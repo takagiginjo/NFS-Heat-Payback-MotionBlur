@@ -10,6 +10,9 @@
 #ifndef SAMPLES
 #define SAMPLES 32
 #endif
+#ifndef REJECTION
+#define REJECTION 50
+#endif
 #ifndef ALTERNATE
 #define ALTERNATE 0
 #endif
@@ -44,6 +47,19 @@ float NativeWeight(float2 vd,float centerDepth,float centerLen,float distancePix
  float2 depthWeight=saturate(float2(d,-d)+0.5);
  float neighborLen=min(max(vd.x,0.0)*scale,cap);
  return dot(depthWeight,saturate(float2(centerLen,neighborLen)-max(distancePixels-1.0,0.0)));
+}
+// Experimental spatial rejection; zero reproduces the v0.4 sampling path.
+float RejectTap(float2 p, float centerDepth, float2 centerVelocity, float cap, float scale) {
+ uint dw,dh,vw,vh;
+ Depth.GetDimensions(dw,dh); Velocity.GetDimensions(vw,vh);
+ int2 q=int2(p.x*horizontalScale,p.y);
+ if(any(q<0)||any(q>=int2(min(dw,vw),min(dh,vh)))) return 0.0;
+ float d=Depth.Load(int3(q,0)).x;
+ float2 v=Velocity.Load(int3(q,0)).xy*localVelocityScale*screenSize*float2(0.25,-0.25);
+ float depthDelta=abs(d-centerDepth);
+ float depthGate=1.0-smoothstep(0.02,0.25,depthDelta/max(0.1,abs(centerDepth)));
+ float velocityGate=1.0-smoothstep(0.2,0.8,length(v-centerVelocity)*scale/max(2.0,cap));
+ return lerp(1.0,depthGate*velocityGate,REJECTION/100.0);
 }
 float4 main(float4 position:SV_Position0):SV_Target0 {
  float2 p=position.xy;
@@ -86,6 +102,9 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
  v=nativeVel*screenSize*0.5;
 #endif
  float centerLen=min(cap,length(v)*scale);
+#if REJECTION > 0
+ float2 rawCenterVelocity=Velocity.Load(int3(local,0)).xy*localVelocityScale*screenSize*float2(0.25,-0.25);
+#endif
  float pixelStep=tile.w*reciprocal*2.0;
  uint halfCount=count/2;
  float3 sum=0;
@@ -108,6 +127,11 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
    float second=lowerVelocity||nearerB?wb:wa;
    wa=first;wb=second;
   }
+#if REJECTION > 0
+  // Test each tap after native pair selection, including the flat fast path.
+  if(va) wa*=RejectTap(a,centerDepth,rawCenterVelocity,cap,scale);
+  if(vb) wb*=RejectTap(b,centerDepth,rawCenterVelocity,cap,scale);
+#endif
   if(va){sum+=Color.Load(int3(int2(a),0)).rgb*wa;totalWeight+=wa;totalValid+=1.0;}
   if(vb){sum+=Color.Load(int3(int2(b),0)).rgb*wb;totalWeight+=wb;totalValid+=1.0;}
  }
