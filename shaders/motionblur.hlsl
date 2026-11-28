@@ -10,6 +10,9 @@
 #ifndef SAMPLES
 #define SAMPLES 32
 #endif
+#ifndef ALTERNATE
+#define ALTERNATE 0
+#endif
 Texture2D<float4> Depth : register(t0);
 Texture2D<float4> Color : register(t1);
 Texture2D<float4> Velocity : register(t2);
@@ -20,6 +23,9 @@ cbuffer Native : register(b0) {
  float tapDensity, flatThreshold; uint noiseSeed; int depthShift;
  float2 velocitySize, tileDimensions;
  float unknown, horizontalScale; float2 screenSize;
+#if ALTERNATE
+ float4 radialParameters; // CB0[4], native alternate variant
+#endif
 };
 float3 Palette(float v) {
  float3 q=max(0.0,(0.733333-abs(v-float3(1.0,0.5,0.0)))*1.363636);
@@ -68,6 +74,17 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
  int2 local=int2(p.x*horizontalScale,p.y);
  float centerDepth=Depth.Load(int3(local,0)).x;
  float2 v=Velocity.Load(int3(local,0)).xy*localVelocityScale*screenSize*float2(0.25,-0.25);
+ #if ALTERNATE
+ uint vw,vh; Velocity.GetDimensions(vw,vh);
+ float2 invSize=1.0/max(float2(vw,vh),1.0);
+ float2 radial=radialParameters.xy-float2(local)*invSize;
+ radial.y*=invSize.x*float(vh);
+ float radius=length(radial);
+ float radialAmount=saturate((radius-radialParameters.w)*radialParameters.z);
+ float2 nativeVel=Velocity.Load(int3(local,0)).xy*localVelocityScale*float2(0.5,-0.5);
+ nativeVel+=radial*(radialAmount/max(radius,1e-8));
+ v=nativeVel*screenSize*0.5;
+#endif
  float centerLen=min(cap,length(v)*scale);
  float pixelStep=tile.w*reciprocal*2.0;
  uint halfCount=count/2;
