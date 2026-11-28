@@ -26,12 +26,18 @@ jobs:
           if ($LASTEXITCODE) { throw 'HLSL compile failed' }
           & $fxc.FullName /nologo /T ps_5_0 /E main /O3 /D ALTERNATE=1 /Fo alternate-validation.cso shaders/motionblur.hlsl
           if ($LASTEXITCODE) { throw 'Alternate HLSL compile failed' }
+          foreach ($variant in 0,1) {
+            & $fxc.FullName /nologo /T ps_5_0 /E main /O3 /D "ALTERNATE=$variant" /D REJECTION=0 /Fo "legacy-$variant.cso" shaders/motionblur.hlsl
+            if ($LASTEXITCODE) { throw 'Legacy permutation compile failed' }
+            & $fxc.FullName /nologo /T ps_5_0 /E main /O3 /D "ALTERNATE=$variant" /D REJECTION=100 /D SAMPLES=64 /Fo "max-$variant.cso" shaders/motionblur.hlsl
+            if ($LASTEXITCODE) { throw 'Maximum quality permutation compile failed' }
+          }
           $source = Get-Content shaders/motionblur.hlsl -Raw
           Set-Content src/blur_source.inc ('static constexpr char kBlurSource[] = R"NFSMB(' + $source + ')NFSMB";') -Encoding ascii
           cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" src/mod.cpp d3dcompiler.lib user32.lib /link /OUT:NFSHeatNativeBlur.addon64
           if ($LASTEXITCODE) { throw 'Compilation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSHeatNativeBlur-v0.4
+          name: NFSHeatNativeBlur-v0.5
           path: NFSHeatNativeBlur.addon64
           if-no-files-found: error
