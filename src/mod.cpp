@@ -15,6 +15,7 @@ using Event=reshade::addon_event;
 constexpr char section[]="NFSHeatNative";
 std::mutex mutex;
 int intensity=150, length=100, samples=32;
+int rejection=50;
 bool enabled=true, active=false;
 int variant=2, active_variant=2;
 ID3DBlob* alternate=nullptr;
@@ -29,9 +30,9 @@ uint32_t crc32(const void* data,size_t n){
 }
 void compile_alternate(){
  if(!enabled || active_variant==0 || (intensity==100 && length==100 && samples==24))return;
- char a[16],b[16],c[16];
- std::snprintf(a,sizeof(a),"%d",intensity);std::snprintf(b,sizeof(b),"%d",length);std::snprintf(c,sizeof(c),"%d",samples);
- D3D_SHADER_MACRO macros[]={{"INTENSITY",a},{"LENGTH",b},{"SAMPLES",c},{"ALTERNATE","1"},{nullptr,nullptr}};
+ char a[16],b[16],c[16],d[16];
+ std::snprintf(a,sizeof(a),"%d",intensity);std::snprintf(b,sizeof(b),"%d",length);std::snprintf(c,sizeof(c),"%d",samples);std::snprintf(d,sizeof(d),"%d",rejection);
+ D3D_SHADER_MACRO macros[]={{"INTENSITY",a},{"LENGTH",b},{"SAMPLES",c},{"REJECTION",d},{"ALTERNATE","1"},{nullptr,nullptr}};
  ID3DBlob* errors=nullptr;
  HRESULT hr=D3DCompile(kBlurSource,sizeof(kBlurSource)-1,"motionblur_alt.hlsl",macros,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&alternate,&errors);
  if(errors){log(static_cast<const char*>(errors->GetBufferPointer()));errors->Release();}
@@ -39,10 +40,10 @@ void compile_alternate(){
 }
 void compile(){
  if(!enabled || active_variant==1 || (intensity==100 && length==100 && samples==24))return;
- if(intensity==150&&length==100&&samples==32){code=kBlurDefault;code_size=sizeof(kBlurDefault);active=true;return;}
- char a[16],b[16],c[16];
- std::snprintf(a,sizeof(a),"%d",intensity);std::snprintf(b,sizeof(b),"%d",length);std::snprintf(c,sizeof(c),"%d",samples);
- D3D_SHADER_MACRO macros[]={{"INTENSITY",a},{"LENGTH",b},{"SAMPLES",c},{nullptr,nullptr}};
+ if(intensity==150&&length==100&&samples==32&&rejection==50){code=kBlurDefault;code_size=sizeof(kBlurDefault);active=true;return;}
+ char a[16],b[16],c[16],d[16];
+ std::snprintf(a,sizeof(a),"%d",intensity);std::snprintf(b,sizeof(b),"%d",length);std::snprintf(c,sizeof(c),"%d",samples);std::snprintf(d,sizeof(d),"%d",rejection);
+ D3D_SHADER_MACRO macros[]={{"INTENSITY",a},{"LENGTH",b},{"SAMPLES",c},{"REJECTION",d},{nullptr,nullptr}};
  ID3DBlob* errors=nullptr;
  HRESULT hr=D3DCompile(kBlurSource,sizeof(kBlurSource)-1,"motionblur.hlsl",macros,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&custom,&errors);
  if(errors){log(static_cast<const char*>(errors->GetBufferPointer()));errors->Release();}
@@ -68,12 +69,14 @@ bool CreatePipeline(device* dev,pipeline_layout,uint32_t count,const pipeline_su
 }
 void Overlay(effect_runtime*){
  std::scoped_lock lock(mutex);
- ImGui::TextUnformatted("NFS Heat Native Blur v0.4 - Dual native variants");
+ ImGui::TextUnformatted("NFS Heat Native Blur v0.5 - Spatial anti-ghosting");
  if(ImGui::Checkbox("Use replacement blur (restart)",&enabled))reshade::set_config_value(nullptr,section,"Enabled",enabled);
  if(ImGui::Combo("Shader variant (restart)",&variant,"Primary only\0Secondary only\0Both\0"))reshade::set_config_value(nullptr,section,"Variant",variant);
  if(ImGui::SliderInt("Intensity (restart)",&intensity,0,400,"%d%%"))reshade::set_config_value(nullptr,section,"Intensity",intensity);
  if(ImGui::SliderInt("Length limit (restart)",&length,25,400,"%d%%"))reshade::set_config_value(nullptr,section,"Length",length);
- if(ImGui::SliderInt("Maximum samples (restart)",&samples,4,48))reshade::set_config_value(nullptr,section,"Samples",samples);
+ if(ImGui::SliderInt("Maximum samples (restart)",&samples,4,64))reshade::set_config_value(nullptr,section,"Samples",samples);
+ if(ImGui::SliderInt("Anti-ghosting (restart)",&rejection,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"Rejection",rejection);
+ ImGui::TextUnformatted("0% = v0.4 sampling; match other settings for comparison.");
  ImGui::Text("Primary: %s | Patched: %u",active?"ready":"stock",applied);
  ImGui::Text("Secondary: %s | Patched: %u",alternate?"ready":"stock",alternate_applied);
  ImGui::TextUnformatted("Sharpening and grain unchanged. Restart after edits.");
@@ -90,13 +93,15 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  reshade::get_config_value(nullptr,section,"Intensity",intensity);
  reshade::get_config_value(nullptr,section,"Length",length);
  reshade::get_config_value(nullptr,section,"Samples",samples);
- intensity=std::clamp(intensity,0,400);length=std::clamp(length,25,400);samples=std::clamp(((samples+3)/4)*4,4,48);
+ intensity=std::clamp(intensity,0,400);length=std::clamp(length,25,400);samples=std::clamp(((samples+3)/4)*4,4,64);
  reshade::get_config_value(nullptr,section,"Variant",variant);
  active_variant=variant=std::clamp(variant,0,2);
+ reshade::get_config_value(nullptr,section,"Rejection",rejection);
+ rejection=std::clamp(rejection,0,100);
  compile();compile_alternate();
  reshade::register_event<Event::create_pipeline>(CreatePipeline);
  reshade::register_overlay("NFS Heat Native Blur",Overlay);
- log("[NFSHeat] v0.4 dual native HLSL initialized; no NGX or 3DMigoto.");
+ log("[NFSHeat] v0.5 spatial anti-ghosting initialized; no NGX or 3DMigoto.");
  return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){
