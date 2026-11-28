@@ -3,6 +3,7 @@
 // weighting. This is a reconstruction, not byte-identical stock code.
 cbuffer LiveControls : register(b13) {
  float4 controls; // intensity, length, samples, rejection
+ float4 renderer; // x: Remake mode, yzw reserved
 };
 #define INTENSITY controls.x
 #define LENGTH controls.y
@@ -58,10 +59,71 @@ float RejectTap(float2 p, float centerDepth, float2 centerVelocity, float cap, f
  float motionEdge=smoothstep(0.35,0.9,motionDelta);
  return 1.0-0.9*saturate(REJECTION/100.0)*depthEdge*motionEdge;
 }
+// Port of Shader-References/FF7-Remake-DX11/blur.hlsl
+// Source blob ce2e16463111f89def9232f49b80b4b7439f67e5.
+// Heat has different bindings and depth encoding. Use local native velocity,
+// not UE's UNORM decoder, and manual bilinear loads (no new sampler binding).
+float3 RemakeColor(float2 p, int2 hi) {
+ float2 q=p-0.5;
+ int2 b=int2(floor(q)); float2 f=frac(q);
+ float3 c00=Color.Load(int3(clamp(b,int2(0,0),hi),0)).rgb;
+ float3 c10=Color.Load(int3(clamp(b+int2(1,0),int2(0,0),hi),0)).rgb;
+ float3 c01=Color.Load(int3(clamp(b+int2(0,1),int2(0,0),hi),0)).rgb;
+ float3 c11=Color.Load(int3(clamp(b+int2(1,1),int2(0,0),hi),0)).rgb;
+ return lerp(lerp(c00,c10,f.x),lerp(c01,c11,f.x),f.y);
+}
+float RemakeNoise(float2 p,float frame) {
+ return frac(52.9829189*frac(dot(floor(p)+frame*5.588238,float2(0.06711056,0.00583715))));
+}
+float4 RemakeBlur(float2 p,float3 center) {
+ uint cw,ch,dw,dh,vw,vh;
+ Color.GetDimensions(cw,ch);Depth.GetDimensions(dw,dh);Velocity.GetDimensions(vw,vh);
+ if(min(min(cw,ch),min(min(dw,dh),min(vw,vh)))==0)return float4(center,1);
+ int2 hi=int2(cw,ch)-1;
+ int2 local=clamp(int2(p.x*horizontalScale,p.y),int2(0,0),int2(vw,vh)-1);
+ float2 raw=Velocity.Load(int3(local,0)).xy;
+ float2 v=raw*localVelocityScale*screenSize*float2(0.25,-0.25);
+#if ALTERNATE
+ float2 invSize=1.0/max(float2(vw,vh),1.0);
+ float2 radial=radialParameters.xy-float2(local)*invSize;
+ radial.y*=invSize.x*float(vh);
+ float radius=length(radial);
+ float radialAmount=saturate((radius-radialParameters.w)*radialParameters.z);
+ v=(raw*localVelocityScale*float2(0.5,-0.5)+radial*(radialAmount/max(radius,1e-8)))*screenSize*0.5;
+#endif
+ // Match Heat's radius units: total centered shutter span = twice radius.
+ float2 delta=v*(2.0*INTENSITY/100.0);
+ float cap=4.0*float(tileSize)*(LENGTH/100.0);
+ float len=length(delta);
+ if(!all(isfinite(delta))||!isfinite(len)||len<1.0)return float4(center,1);
+ delta*=min(1.0,cap/max(len,1e-6));
+ if(length(delta)<1.0)return float4(center,1);
+ int n=clamp(int(SAMPLES),4,64);
+ float jitter=RemakeNoise(p,float(noiseSeed&1023u))-0.5;
+ int2 dp=clamp(int2(p.x*horizontalScale,p.y),int2(0,0),int2(dw,dh)-1);
+ float d0=Depth.Load(int3(dp,0)).x;
+ float3 sum=0;float weight=0;
+ [loop] for(int i=0;i<n;i++){
+  float t=(float(i)+0.5+jitter)/float(n)-0.5;
+  float2 tap=clamp(p+delta*t,float2(0.5,0.5),float2(cw,ch)-0.5);
+  float w=1.0;
+  [branch] if(REJECTION>0.0){
+   int2 q=clamp(int2(tap.x*horizontalScale,tap.y),int2(0,0),int2(dw,dh)-1);
+   float d=Depth.Load(int3(q,0)).x;
+   // Heat depth units are not UE centimetres. Use symmetric relative depth
+   // separation until foreground direction/linearization is verified.
+   float edge=smoothstep(0.08,0.4,abs(d-d0)/max(0.1,max(abs(d),abs(d0))));
+   w=1.0-0.95*saturate(REJECTION/100.0)*edge;
+  }
+  sum+=RemakeColor(tap,hi)*w;weight+=w;
+ }
+ return float4(weight>1e-5?sum/weight:center,1);
+}
 float4 main(float4 position:SV_Position0):SV_Target0 {
  float2 p=position.xy;
  float3 center=Color.Load(int3(int2(p),0)).rgb;
  if(INTENSITY==0 || tileSize==0 || any(screenSize<=0.0)) return float4(center,1);
+ [branch] if(renderer.x>0.5 && mode==0) return RemakeBlur(p,center);
  float2 tileCoord=p/float(tileSize)+TileNoise(p);
  tileCoord.x*=horizontalScale;
  float4 tile=Tiles.Load(int3(int2(clamp(tileCoord,0.0,max(tileDimensions-1.0,0.0))),0));
