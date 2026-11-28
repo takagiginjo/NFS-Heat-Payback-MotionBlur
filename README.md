@@ -1,2 +1,4 @@
-# Heat Native Blur v0.6 — Live controls
+# Heat Native Blur v0.7 — Live controls
 Both native variants supported. Intensity, radius limit, adaptive sample cap and spatial anti-ghosting update at matching direct draw calls through a dedicated D3D11 b13 constant buffer, restoring the previous binding afterwards. Shader enable/variant selection still requires restart; disable for exact stock bytecode. Intensity zero removes blur in the replacement rather than restoring stock. Anti-ghosting zero restores legacy sampling at matching settings. Live draw counter is diagnostic. Indirect/DrawAuto paths not supported by this experimental build. GPU compilation and gameplay verification pending. v0.5 remains available at commit 0b51bb3bad78c6abe16b757d542cde438205f3c4.
+
+Selective rejection: depth and motion discontinuities must coincide; accepted samples are renormalized to preserve native blur coverage. Zero rejection retains the old sampling path. At maximum rejection each eligible tap retains at least 10% of its native weight; this is a spatial heuristic, not a temporal ghosting fix. In-game validation pending.
