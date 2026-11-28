@@ -1,7 +1,8 @@
-// Adapted from user-supplied 3DMigoto 44aa427c5f4281a7-ps_replace.txt.
-// Heat PS 55409C98, four-register b0 variant only.
+// Experimental reconstruction of captured Heat PS 55409C98 (SM5).
+// Preserve the native tile selection, symmetric paired taps and depth/velocity
+// weighting. This is a reconstruction, not byte-identical stock code.
 #ifndef INTENSITY
-#define INTENSITY 250
+#define INTENSITY 150
 #endif
 #ifndef LENGTH
 #define LENGTH 100
@@ -9,55 +10,92 @@
 #ifndef SAMPLES
 #define SAMPLES 32
 #endif
-Texture2D<float4> depthTexture : register(t0);
-Texture2D<float4> mainTexture : register(t1);
-Texture2D<float4> velocityTexture : register(t2);
-Texture2D<float4> velocityTileTexture : register(t3);
-Texture2D<float4> t4 : register(t4);
-cbuffer cb0 : register(b0) {
- uint maxSamples; uint unk1; int blurVisualizationMode; float unk3;
- float unk4; float unk5; int unk6; int unk7;
- float2 velocityPixelSize; float2 velocityTilePixelSize;
- float unk9; float unk10; float2 screenPixelSize;
+Texture2D<float4> Depth : register(t0);
+Texture2D<float4> Color : register(t1);
+Texture2D<float4> Velocity : register(t2);
+Texture2D<float4> Tiles : register(t3);
+Texture2D<float4> VelocityDepth : register(t4);
+cbuffer Native : register(b0) {
+ uint maxSamples, tileSize, mode; float localVelocityScale;
+ float tapDensity, flatThreshold; uint noiseSeed; int depthShift;
+ float2 velocitySize, tileDimensions;
+ float unknown, horizontalScale; float2 screenSize;
 };
-float4 main(float4 screenPos : SV_Position0) : SV_Target0 {
- const float velScale = 0.1 * (INTENSITY / 100.0);
- const float maxVel = 10.0 / (LENGTH / 100.0);
- const float maxDepth = 5.0, minDepthCheck = 0.15;
- const float2 invPixelSize = 1.0 / screenPixelSize;
- float2 texCoords = invPixelSize * screenPos.xy;
- float3 blurColor = mainTexture.Load(int3(screenPos.xy,0)).xyz;
- float2 screenSpaceVel = velocityTexture.Load(int3(screenPos.xy,0)).xy * float2(-velScale,velScale);
- float velLengthMax = length(screenSpaceVel) * maxVel;
- if (velLengthMax > 1.0) screenSpaceVel /= velLengthMax;
- float depthThresh = min(maxDepth,depthTexture.Load(int3(screenPos.xy,0)).x-minDepthCheck);
- float sampleCount = max(1.0,length(screenSpaceVel / invPixelSize));
- sampleCount = sampleCount > 1.0 ? ceil(sampleCount * 0.25)*4.0 : 1.0;
- sampleCount = min(float(SAMPLES),sampleCount);
- if (sampleCount <= 1.0) return float4(blurColor,1.0);
- screenSpaceVel /= sampleCount;
- uint2 pos = uint2(screenPos.xy) + uint(unk6);
- pos = mad(pos.xx,uint2(0xf4559d5,0x2e48eddb),pos.yy);
- pos *= 1025u; pos ^= pos >> 6u; pos *= 9u; pos &= 127u;
- float2 uvNoise = -((float2(pos)/127.0-0.5)*0.75);
- texCoords += screenSpaceVel * uvNoise;
- float val=1.0, i=1.0;
- uint width,height; mainTexture.GetDimensions(width,height);
- uint dw,dh; depthTexture.GetDimensions(dw,dh);
- int2 limit=int2(min(width,dw),min(height,dh));
- [loop] while (true) {
-  if (i >= sampleCount) break;
-  [unroll] for(int k=0;k<4;k++) {
-   texCoords += screenSpaceVel;
-   int2 texPos=int2(texCoords*screenPixelSize);
-   if(all(texPos>=0)&&all(texPos<limit)){
-    float3 col=mainTexture.Load(int3(texPos,0)).xyz;
-    float depth=depthTexture.Load(int3(texPos,0)).x;
-    float weight=depthThresh<depth?1.0:0.0;
-    blurColor+=col*weight;val+=weight;
-   }
-   i++;
+float3 Palette(float v) {
+ float3 q=max(0.0,(0.733333-abs(v-float3(1.0,0.5,0.0)))*1.363636);
+ return q*q*(3.0-2.0*q);
+}
+float2 TileNoise(float2 pixel) {
+ if(mode!=0) return 0.0;
+ uint2 p=uint2(pixel)+noiseSeed;
+ p=p.xx*uint2(0x0f4559d5,0x2e48eddb)+p.yy;
+ p*=1025u;p^=p>>6u;p*=9u;p&=127u;
+ return -(float2(p)/127.0-0.5)*0.75;
+}
+bool Inside(float2 p) { return all(p>=0.0)&&all(p<screenSize); }
+float NativeWeight(float2 vd,float centerDepth,float centerLen,float distancePixels,float scale,float cap) {
+ float d=vd.y-centerDepth;
+ float2 depthWeight=saturate(float2(d,-d)+0.5);
+ float neighborLen=min(max(vd.x,0.0)*scale,cap);
+ return dot(depthWeight,saturate(float2(centerLen,neighborLen)-max(distancePixels-1.0,0.0)));
+}
+float4 main(float4 position:SV_Position0):SV_Target0 {
+ float2 p=position.xy;
+ float3 center=Color.Load(int3(int2(p),0)).rgb;
+ if(INTENSITY==0 || tileSize==0 || any(screenSize<=0.0)) return float4(center,1);
+ float2 tileCoord=p/float(tileSize)+TileNoise(p);
+ tileCoord.x*=horizontalScale;
+ float4 tile=Tiles.Load(int3(int2(clamp(tileCoord,0.0,max(tileDimensions-1.0,0.0))),0));
+ if(mode==1) return float4(Palette(saturate(tile.z*100.0)),1);
+ // The original local velocity path clamps magnitude to twice the tile size.
+ // Use the same scale as a tunable radius ceiling; never extend beyond the
+ // requested length cap even at high intensity.
+ float cap=2.0*float(tileSize)*(LENGTH/100.0);
+ float requested=INTENSITY/100.0;
+ float originalSpan=max(tile.w,length(tile.xy));
+ float scale=min(requested,cap/max(originalSpan,1e-6));
+ tile.xy*=scale;tile.w*=scale;
+ if(tile.w<=1.0) return float4(center*(mode==3?float3(0,0.239294,1):float3(1,1,1)),1);
+ uint count=min(uint(SAMPLES),max(2u,2u*uint(max(0.0,tile.w*tapDensity))));
+ count=max(2u,count&~1u);
+ if(mode==2) return float4(Palette(float(count)/max(1.0,float(SAMPLES))),1);
+ float2 parity=float2(uint2(p+float2(1,0))&1u);
+ float jitter=(parity.x*0.5-0.25)*(parity.y*2.0-1.0);
+ float reciprocal=1.0/(float(count)+1.0);
+ float2 step=tile.xy*(2.0*reciprocal);
+ float2 origin=p+tile.xy*((jitter+1.0)*2.0*reciprocal-1.0);
+ bool flat=tile.z<flatThreshold*0.0025;
+ int2 local=int2(p.x*horizontalScale,p.y);
+ float centerDepth=Depth.Load(int3(local,0)).x;
+ float2 v=Velocity.Load(int3(local,0)).xy*localVelocityScale*screenSize*float2(0.25,-0.25);
+ float centerLen=min(cap,length(v)*scale);
+ float pixelStep=tile.w*reciprocal*2.0;
+ uint halfCount=count/2;
+ float3 sum=0;
+ float totalValid=0,totalWeight=0;
+ [loop] for(uint j=0;j<halfCount;++j) {
+  float hi=float(halfCount+j),lo=float(halfCount-j-1);
+  float2 a=origin+hi*step,b=origin+lo*step;
+  bool va=Inside(a),vb=Inside(b);
+  float wa=1.0,wb=1.0;
+  if(!flat) {
+   int2 ia=int2(a.x*horizontalScale,a.y)>>depthShift;
+   int2 ib=int2(b.x*horizontalScale,b.y)>>depthShift;
+   float2 da=VelocityDepth.Load(int3(ia,0)).xy;
+   float2 db=VelocityDepth.Load(int3(ib,0)).xy;
+   wa=NativeWeight(da,centerDepth,centerLen,abs(lo-(float(halfCount)-0.5))*pixelStep,scale,cap);
+   wb=NativeWeight(db,centerDepth,centerLen,abs(hi-(float(halfCount)-0.5))*pixelStep,scale,cap);
+   // Preserve the stock pair-selection rule, before viewport rejection.
+   bool lowerVelocity=da.x<db.x, nearerB=db.y<da.y;
+   float first=lowerVelocity&&nearerB?wb:wa;
+   float second=lowerVelocity||nearerB?wb:wa;
+   wa=first;wb=second;
   }
+  if(va){sum+=Color.Load(int3(int2(a),0)).rgb*wa;totalWeight+=wa;totalValid+=1.0;}
+  if(vb){sum+=Color.Load(int3(int2(b),0)).rgb*wb;totalWeight+=wb;totalValid+=1.0;}
  }
- return float4(blurColor/val,1.0);
+ float inv=1.0/max(totalValid,0.00001);
+ float3 result=center*(1.0-totalWeight*inv)+sum*inv;
+ if(mode==3) result*=flat?float3(0.239294,1,0.239294):float3(1,0.239294,0);
+ return float4(result,1);
 }

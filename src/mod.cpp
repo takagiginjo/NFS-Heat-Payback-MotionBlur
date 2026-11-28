@@ -14,7 +14,7 @@ using namespace reshade::api;
 using Event=reshade::addon_event;
 constexpr char section[]="NFSHeatNative";
 std::mutex mutex;
-int intensity=250, length=100, samples=32;
+int intensity=150, length=100, samples=32;
 bool enabled=true, active=false;
 unsigned applied=0;
 ID3DBlob* custom=nullptr;
@@ -25,8 +25,8 @@ uint32_t crc32(const void* data,size_t n){
  for(size_t i=0;i<n;i++){c^=p[i];for(int j=0;j<8;j++)c=(c>>1)^(0xEDB88320u&(0u-(c&1u)));}return ~c;
 }
 void compile(){
- if(!enabled)return;
- if(intensity==250&&length==100&&samples==32){code=kBlurDefault;code_size=sizeof(kBlurDefault);active=true;return;}
+ if(!enabled || (intensity==100 && length==100 && samples==24))return;
+ if(intensity==150&&length==100&&samples==32){code=kBlurDefault;code_size=sizeof(kBlurDefault);active=true;return;}
  char a[16],b[16],c[16];
  std::snprintf(a,sizeof(a),"%d",intensity);std::snprintf(b,sizeof(b),"%d",length);std::snprintf(c,sizeof(c),"%d",samples);
  D3D_SHADER_MACRO macros[]={{"INTENSITY",a},{"LENGTH",b},{"SAMPLES",c},{nullptr,nullptr}};
@@ -44,13 +44,13 @@ bool CreatePipeline(device* dev,pipeline_layout,uint32_t count,const pipeline_su
   auto& s=*const_cast<shader_desc*>(static_cast<const shader_desc*>(objects[i].data));
   if(!s.code||s.code_size!=7060||crc32(s.code,s.code_size)!=0x55409C98)continue;
   s.code=code;s.code_size=code_size;changed=true;
-  if(++applied<=5)log("[NFSHeat] HLSL motion blur substituted PS 55409C98.");
+  if(++applied<=5)log("[NFSHeat] Stock-derived HLSL motion blur substituted PS 55409C98.");
  }
  return changed;
 }
 void Overlay(effect_runtime*){
  std::scoped_lock lock(mutex);
- ImGui::TextUnformatted("NFS Heat Native Blur v0.2 - HLSL");
+ ImGui::TextUnformatted("NFS Heat Native Blur v0.3 - Stock reconstruction");
  if(ImGui::Checkbox("Use replacement blur (restart)",&enabled))reshade::set_config_value(nullptr,section,"Enabled",enabled);
  if(ImGui::SliderInt("Intensity (restart)",&intensity,0,400,"%d%%"))reshade::set_config_value(nullptr,section,"Intensity",intensity);
  if(ImGui::SliderInt("Length limit (restart)",&length,25,400,"%d%%"))reshade::set_config_value(nullptr,section,"Length",length);
@@ -74,7 +74,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  compile();
  reshade::register_event<Event::create_pipeline>(CreatePipeline);
  reshade::register_overlay("NFS Heat Native Blur",Overlay);
- log("[NFSHeat] v0.2 HLSL initialized; no NGX or 3DMigoto.");
+ log("[NFSHeat] v0.3 stock-derived HLSL initialized; no NGX or 3DMigoto.");
  return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){
