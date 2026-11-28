@@ -17,7 +17,7 @@ using namespace reshade::api;
 using Event=reshade::addon_event;
 constexpr char section[]="NFSHeatNative";
 std::mutex mutex;
-int intensity=150, samples=32;
+int intensity=150, samples=32, blur_length=65;
 int rejection=50;
 int renderer_mode=1;
 bool enabled=true, active=false;
@@ -75,7 +75,7 @@ template<class F> bool LiveDraw(command_list* cmd,F issue){
   auto found=buffers.find(dev);
   if(found==buffers.end())return false;
   buffer=found->second;buffer->AddRef();
-  values[0]=float(intensity);values[1]=65.0f;
+  values[0]=float(intensity);values[1]=float(blur_length);
   values[2]=float(std::clamp(((samples+3)/4)*4,4,64));values[3]=float(rejection);values[4]=float(renderer_mode);
   if(++live_draws==1)log("[NFSHeat] Live controls bound to first motion blur draw.");
  }
@@ -123,11 +123,12 @@ bool CreatePipeline(device* dev,pipeline_layout,uint32_t count,const pipeline_su
 }
 void Overlay(effect_runtime*){
  std::scoped_lock lock(mutex);
- ImGui::TextUnformatted("NFS Heat Native Blur v0.10 - Remake comparison");
+ ImGui::TextUnformatted("NFS Heat Native Blur v0.11 - Remake comparison");
  if(ImGui::Checkbox("Use replacement blur (restart)",&enabled))reshade::set_config_value(nullptr,section,"Enabled",enabled);
  if(ImGui::Combo("Shader variant (restart)",&variant,"Primary only\0Secondary only\0Both\0"))reshade::set_config_value(nullptr,section,"Variant",variant);
  if(ImGui::Combo("Renderer (live)",&renderer_mode,"Heat native v0.7\0FF7 Remake style\0"))reshade::set_config_value(nullptr,section,"Renderer",renderer_mode);
  if(ImGui::SliderInt("Intensity (live)",&intensity,0,400,"%d%%"))reshade::set_config_value(nullptr,section,"Intensity",intensity);
+ if(ImGui::SliderInt("Length (live)",&blur_length,25,400,"%d%%"))reshade::set_config_value(nullptr,section,"Length",blur_length);
  if(ImGui::SliderInt("Maximum samples (live)",&samples,4,64))reshade::set_config_value(nullptr,section,"Samples",samples);
  if(ImGui::SliderInt("Anti-ghosting (live)",&rejection,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"Rejection",rejection);
  ImGui::TextUnformatted("Remake: centered local velocity, bilinear taps, normalized depth weights.");
@@ -146,6 +147,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  if(_wcsicmp(base,L"NeedForSpeedHeat.exe")!=0){reshade::unregister_addon(addon,reshade_module);return false;}
  reshade::get_config_value(nullptr,section,"Enabled",enabled);
  reshade::get_config_value(nullptr,section,"Intensity",intensity);
+ reshade::get_config_value(nullptr,section,"Length",blur_length);blur_length=std::clamp(blur_length,25,400);
  reshade::get_config_value(nullptr,section,"Samples",samples);
  intensity=std::clamp(intensity,0,400);samples=std::clamp(((samples+3)/4)*4,4,64);
  reshade::get_config_value(nullptr,section,"Variant",variant);
@@ -165,7 +167,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  reshade::register_event<Event::draw_indexed>(DrawIndexed);
  reshade::register_event<Event::create_pipeline>(CreatePipeline);
  reshade::register_overlay("NFS Heat Native Blur",Overlay);
- log("[NFSHeat] v0.10 live controls initialized; no NGX or 3DMigoto.");
+ log("[NFSHeat] v0.11 live controls initialized; no NGX or 3DMigoto.");
  return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){
