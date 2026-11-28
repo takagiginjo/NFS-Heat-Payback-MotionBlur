@@ -122,7 +122,7 @@ bool CreatePipeline(device* dev,pipeline_layout,uint32_t count,const pipeline_su
 }
 void Overlay(effect_runtime*){
  std::scoped_lock lock(mutex);
- ImGui::TextUnformatted("NFS Heat Native Blur v0.6 - Live controls");
+ ImGui::TextUnformatted("NFS Heat Native Blur v0.7 - Live controls");
  if(ImGui::Checkbox("Use replacement blur (restart)",&enabled))reshade::set_config_value(nullptr,section,"Enabled",enabled);
  if(ImGui::Combo("Shader variant (restart)",&variant,"Primary only\0Secondary only\0Both\0"))reshade::set_config_value(nullptr,section,"Variant",variant);
  if(ImGui::SliderInt("Intensity (live)",&intensity,0,400,"%d%%"))reshade::set_config_value(nullptr,section,"Intensity",intensity);
@@ -163,7 +163,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  reshade::register_event<Event::draw_indexed>(DrawIndexed);
  reshade::register_event<Event::create_pipeline>(CreatePipeline);
  reshade::register_overlay("NFS Heat Native Blur",Overlay);
- log("[NFSHeat] v0.6 live controls initialized; no NGX or 3DMigoto.");
+ log("[NFSHeat] v0.7 live controls initialized; no NGX or 3DMigoto.");
  return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){
