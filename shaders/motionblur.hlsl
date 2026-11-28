@@ -57,7 +57,8 @@ float RejectTap(float2 p, float centerDepth, float2 centerVelocity, float cap, f
  float depthEdge=smoothstep(0.08,0.4,depthDelta);
  float motionDelta=length(v-centerVelocity)/max(2.0,max(length(v),length(centerVelocity)));
  float motionEdge=smoothstep(0.35,0.9,motionDelta);
- return 1.0-0.9*saturate(REJECTION/100.0)*depthEdge*motionEdge;
+ float keep=1.0-max(depthEdge*0.75,motionEdge*0.85);
+ return lerp(1.0,max(0.005,keep*keep),saturate(REJECTION/100.0));
 }
 // Port of Shader-References/FF7-Remake-DX11/blur.hlsl
 // Source blob ce2e16463111f89def9232f49b80b4b7439f67e5.
@@ -102,22 +103,36 @@ float4 RemakeBlur(float2 p,float3 center) {
  float jitter=RemakeNoise(p,float(noiseSeed&1023u))-0.5;
  int2 dp=clamp(int2(p.x*horizontalScale,p.y),int2(0,0),int2(dw,dh)-1);
  float d0=Depth.Load(int3(dp,0)).x;
- float3 sum=0;float weight=0;
+ float3 sum=0;float weight=0;float nominal=0;
+ float rejection=saturate(REJECTION/100.0);
+ float2 rawCenter=raw*localVelocityScale*screenSize*float2(0.25,-0.25);
  [loop] for(int i=0;i<n;i++){
   float t=(float(i)+0.5+jitter)/float(n)-0.5;
   float2 tap=clamp(p+delta*t,float2(0.5,0.5),float2(cw,ch)-0.5);
-  float w=1.0;
+  float shutter=lerp(1.0,0.55+0.45*cos(3.14159265*t),rejection);
+  nominal+=shutter;
+  float w=shutter;
+  float boundary=0.0;
   [branch] if(REJECTION>0.0){
    int2 q=clamp(int2(tap.x*horizontalScale,tap.y),int2(0,0),int2(dw,dh)-1);
    float d=Depth.Load(int3(q,0)).x;
    // Heat depth units are not UE centimetres. Use symmetric relative depth
    // separation until foreground direction/linearization is verified.
    float edge=smoothstep(0.08,0.4,abs(d-d0)/max(0.1,max(abs(d),abs(d0))));
-   w=1.0-0.95*saturate(REJECTION/100.0)*edge;
+   int2 vq=clamp(int2(tap.x*horizontalScale,tap.y),int2(0,0),int2(vw,vh)-1);
+   float2 neighbor=Velocity.Load(int3(vq,0)).xy*localVelocityScale*screenSize*float2(0.25,-0.25);
+   float mvEdge=smoothstep(0.30,0.95,length(neighbor-rawCenter)/max(2.0,max(length(neighbor),length(rawCenter))));
+   boundary=max(edge*0.75,mvEdge*0.85);
+   float keep=1.0-boundary;
+   w*=lerp(1.0,max(0.005,keep*keep),rejection);
   }
-  sum+=RemakeColor(tap,hi)*w;weight+=w;
+  float3 linearColor=RemakeColor(tap,hi);
+  float3 pointColor=Color.Load(int3(clamp(int2(tap),int2(0,0),hi),0)).rgb;
+  sum+=lerp(linearColor,pointColor,rejection*smoothstep(0.15,0.65,boundary))*w;weight+=w;
  }
- return float4(weight>1e-5?sum/weight:center,1);
+ float3 filtered=weight>1e-5?sum/weight:center;
+ float coverage=lerp(1.0,saturate(weight/max(2.0,nominal*0.30)),rejection);
+ return float4(lerp(center,filtered,coverage),1);
 }
 float4 main(float4 position:SV_Position0):SV_Target0 {
  float2 p=position.xy;
@@ -197,7 +212,7 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
  float3 result=center*(1.0-totalWeight*inv)+sum*inv;
  [branch] if(REJECTION>0.0 && nativeWeight>1e-5) {
   float3 filtered=totalWeight>1e-5?sum/max(totalWeight,1e-5):nativeSum/nativeWeight;
-  float blurCoverage=saturate(nativeWeight*inv);
+  float blurCoverage=saturate(nativeWeight*inv)*lerp(1.0,saturate(totalWeight/max(1e-5,nativeWeight*0.30)),saturate(REJECTION/100.0));
   result=lerp(center,filtered,blurCoverage);
  }
  if(mode==3) result*=flat?float3(0.239294,1,0.239294):float3(1,0.239294,0);
