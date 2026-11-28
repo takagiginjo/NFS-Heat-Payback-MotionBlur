@@ -30,6 +30,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'Compilation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSHeatNativeBlur-v0.7
+          name: NFSHeatNativeBlur-v0.8
           path: NFSHeatNativeBlur.addon64
           if-no-files-found: error
