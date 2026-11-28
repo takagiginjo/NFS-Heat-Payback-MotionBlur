@@ -43,18 +43,20 @@ float NativeWeight(float2 vd,float centerDepth,float centerLen,float distancePix
  float neighborLen=min(max(vd.x,0.0)*scale,cap);
  return dot(depthWeight,saturate(float2(centerLen,neighborLen)-max(distancePixels-1.0,0.0)));
 }
-// Experimental spatial rejection; zero reproduces the v0.4 sampling path.
+// Reject only where depth AND motion disagree; preserve the native blur
+// contribution by redistributing accepted sample weights.
 float RejectTap(float2 p, float centerDepth, float2 centerVelocity, float cap, float scale) {
  uint dw,dh,vw,vh;
  Depth.GetDimensions(dw,dh); Velocity.GetDimensions(vw,vh);
  int2 q=int2(p.x*horizontalScale,p.y);
- if(any(q<0)||any(q>=int2(min(dw,vw),min(dh,vh)))) return 0.0;
+ if(any(q<0)||any(q>=int2(min(dw,vw),min(dh,vh)))) return 1.0;
  float d=Depth.Load(int3(q,0)).x;
  float2 v=Velocity.Load(int3(q,0)).xy*localVelocityScale*screenSize*float2(0.25,-0.25);
- float depthDelta=abs(d-centerDepth);
- float depthGate=1.0-smoothstep(0.02,0.25,depthDelta/max(0.1,abs(centerDepth)));
- float velocityGate=1.0-smoothstep(0.2,0.8,length(v-centerVelocity)*scale/max(2.0,cap));
- return lerp(1.0,depthGate*velocityGate,REJECTION/100.0);
+ float depthDelta=abs(d-centerDepth)/max(0.1,max(abs(d),abs(centerDepth)));
+ float depthEdge=smoothstep(0.08,0.4,depthDelta);
+ float motionDelta=length(v-centerVelocity)/max(2.0,max(length(v),length(centerVelocity)));
+ float motionEdge=smoothstep(0.35,0.9,motionDelta);
+ return 1.0-0.9*saturate(REJECTION/100.0)*depthEdge*motionEdge;
 }
 float4 main(float4 position:SV_Position0):SV_Target0 {
  float2 p=position.xy;
@@ -101,7 +103,8 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
  float pixelStep=tile.w*reciprocal*2.0;
  uint halfCount=count/2;
  float3 sum=0;
- float totalValid=0,totalWeight=0;
+ float totalValid=0,totalWeight=0,nativeWeight=0;
+ float3 nativeSum=0;
  [loop] for(uint j=0;j<halfCount;++j) {
   float hi=float(halfCount+j),lo=float(halfCount-j-1);
   float2 a=origin+hi*step,b=origin+lo*step;
@@ -120,15 +123,21 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
    float second=lowerVelocity||nearerB?wb:wa;
    wa=first;wb=second;
   }
+  float oldWa=wa,oldWb=wb;
   [branch] if(REJECTION>0.0) {
    if(va) wa*=RejectTap(a,centerDepth,rawCenterVelocity,cap,scale);
    if(vb) wb*=RejectTap(b,centerDepth,rawCenterVelocity,cap,scale);
   }
-  if(va){sum+=Color.Load(int3(int2(a),0)).rgb*wa;totalWeight+=wa;totalValid+=1.0;}
-  if(vb){sum+=Color.Load(int3(int2(b),0)).rgb*wb;totalWeight+=wb;totalValid+=1.0;}
+  if(va){float3 col=Color.Load(int3(int2(a),0)).rgb;sum+=col*wa;totalWeight+=wa;totalValid+=1.0;nativeSum+=col*oldWa;nativeWeight+=oldWa;}
+  if(vb){float3 col=Color.Load(int3(int2(b),0)).rgb;sum+=col*wb;totalWeight+=wb;totalValid+=1.0;nativeSum+=col*oldWb;nativeWeight+=oldWb;}
  }
  float inv=1.0/max(totalValid,0.00001);
  float3 result=center*(1.0-totalWeight*inv)+sum*inv;
+ [branch] if(REJECTION>0.0 && nativeWeight>1e-5) {
+  float3 filtered=totalWeight>1e-5?sum/max(totalWeight,1e-5):nativeSum/nativeWeight;
+  float blurCoverage=saturate(nativeWeight*inv);
+  result=lerp(center,filtered,blurCoverage);
+ }
  if(mode==3) result*=flat?float3(0.239294,1,0.239294):float3(1,0.239294,0);
  return float4(result,1);
 }
