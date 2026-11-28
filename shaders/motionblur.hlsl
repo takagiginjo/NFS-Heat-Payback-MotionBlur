@@ -2,11 +2,11 @@
 // Preserve the native tile selection, symmetric paired taps and depth/velocity
 // weighting. This is a reconstruction, not byte-identical stock code.
 cbuffer LiveControls : register(b13) {
- float4 controls; // intensity, length, samples, rejection
+ float4 controls; // intensity, reserved, samples, rejection
  float4 renderer; // x: Remake mode, yzw reserved
 };
 #define INTENSITY controls.x
-#define LENGTH controls.y
+#define LENGTH 65.0 // Fixed radius limit; not configurable
 #define SAMPLES controls.z
 #define REJECTION controls.w
 #ifndef ALTERNATE
