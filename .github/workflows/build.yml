@@ -20,10 +20,16 @@ jobs:
         shell: pwsh
         run: |
           $sdk = "$env:RUNNER_TEMP/reshade"
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'FXC not found' }
+          & $fxc.FullName /nologo /T ps_5_0 /E main /O3 /Fh src/blur_default.inc /Vn kBlurDefault shaders/motionblur.hlsl
+          if ($LASTEXITCODE) { throw 'HLSL compile failed' }
+          $source = Get-Content shaders/motionblur.hlsl -Raw
+          Set-Content src/blur_source.inc ('static constexpr char kBlurSource[] = R"NFSMB(' + $source + ')NFSMB";') -Encoding ascii
           cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" src/mod.cpp d3dcompiler.lib user32.lib /link /OUT:NFSHeatNativeBlur.addon64
           if ($LASTEXITCODE) { throw 'Compilation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSHeatNativeBlur-v0.1
+          name: NFSHeatNativeBlur-v0.2
           path: NFSHeatNativeBlur.addon64
           if-no-files-found: error
