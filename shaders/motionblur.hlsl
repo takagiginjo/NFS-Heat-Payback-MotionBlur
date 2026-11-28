@@ -1,18 +1,13 @@
 // Experimental reconstruction of captured Heat PS 55409C98 (SM5).
 // Preserve the native tile selection, symmetric paired taps and depth/velocity
 // weighting. This is a reconstruction, not byte-identical stock code.
-#ifndef INTENSITY
-#define INTENSITY 150
-#endif
-#ifndef LENGTH
-#define LENGTH 100
-#endif
-#ifndef SAMPLES
-#define SAMPLES 32
-#endif
-#ifndef REJECTION
-#define REJECTION 50
-#endif
+cbuffer LiveControls : register(b13) {
+ float4 controls; // intensity, length, samples, rejection
+};
+#define INTENSITY controls.x
+#define LENGTH controls.y
+#define SAMPLES controls.z
+#define REJECTION controls.w
 #ifndef ALTERNATE
 #define ALTERNATE 0
 #endif
@@ -102,9 +97,7 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
  v=nativeVel*screenSize*0.5;
 #endif
  float centerLen=min(cap,length(v)*scale);
-#if REJECTION > 0
  float2 rawCenterVelocity=Velocity.Load(int3(local,0)).xy*localVelocityScale*screenSize*float2(0.25,-0.25);
-#endif
  float pixelStep=tile.w*reciprocal*2.0;
  uint halfCount=count/2;
  float3 sum=0;
@@ -127,11 +120,10 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
    float second=lowerVelocity||nearerB?wb:wa;
    wa=first;wb=second;
   }
-#if REJECTION > 0
-  // Test each tap after native pair selection, including the flat fast path.
-  if(va) wa*=RejectTap(a,centerDepth,rawCenterVelocity,cap,scale);
-  if(vb) wb*=RejectTap(b,centerDepth,rawCenterVelocity,cap,scale);
-#endif
+  [branch] if(REJECTION>0.0) {
+   if(va) wa*=RejectTap(a,centerDepth,rawCenterVelocity,cap,scale);
+   if(vb) wb*=RejectTap(b,centerDepth,rawCenterVelocity,cap,scale);
+  }
   if(va){sum+=Color.Load(int3(int2(a),0)).rgb*wa;totalWeight+=wa;totalValid+=1.0;}
   if(vb){sum+=Color.Load(int3(int2(b),0)).rgb*wb;totalWeight+=wb;totalValid+=1.0;}
  }
