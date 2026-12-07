@@ -44,7 +44,7 @@ uint64_t dims(UINT w,UINT h){return (uint64_t(w)<<32)|h;}
 std::string dimsText(uint64_t d){return std::to_string(d>>32)+"x"+std::to_string(uint32_t(d));}
 bool qualityScale(UINT w,UINT h,uint64_t out){
  UINT ow=UINT(out>>32),oh=UINT(out);
- return ow>w&&oh>h&&std::abs(float(w)/ow-2.0f/3.0f)<=.025f&&std::abs(float(h)/oh-2.0f/3.0f)<=.025f;
+ return HeatFinal::qualityDimensions(w,h,ow,oh);
 }
 bool srChainSeen=false; unsigned srArmedMisses=0; ULONGLONG srCapturedAt=0;
 Microsoft::WRL::ComPtr<ID3D11Resource> srTonemapResource;
@@ -206,7 +206,7 @@ template<class Draw> bool FinalDraw(command_list* cmd,uint32_t count,uint32_t in
   if(srTraceFinal++<20)log("[HeatSR] Final candidate "+dimsText(dims(id.Width,id.Height))+" -> "+dimsText(dims(od.Width,od.Height))+" tonemapMatch="+std::to_string(linked)+" fmt="+std::to_string(id.Format));
   if(!linked||dims(od.Width,od.Height)!=srOutputDims)return false;
   if(id.Width!=sr.width||id.Height!=sr.height||od.Width<=sr.width||od.Height<=sr.height)return false;
-  if(std::abs(float(sr.width)/od.Width-2.0f/3.0f)>.025f||std::abs(float(sr.height)/od.Height-2.0f/3.0f)>.025f)return false;
+  if(!HeatFinal::qualityDimensions(sr.width,sr.height,od.Width,od.Height))return false;
   ++srFinal;srArmedMisses=0;
   if(!srChainSeen){
    srChainSeen=true;sr.pending=false;log("[HeatSR] Verified tonemap -> final compositor "+std::to_string(sr.width)+"x"+std::to_string(sr.height)+" -> "+std::to_string(od.Width)+"x"+std::to_string(od.Height));return false;
@@ -240,7 +240,7 @@ void DestroyDevice(device* dev){
 }
 void Overlay(effect_runtime*){
  ImGui::TextUnformatted("NFS Heat DLAA / DLSS Quality alpha - experimental");
- if(ImGui::Combo("Mode (restart required)",&selectedMode,"DLAA (100% scale)\0DLSS Quality (67% scale)\0"))reshade::set_config_value(nullptr,section,"Mode",selectedMode);
+ if(ImGui::Combo("Mode (restart required)",&selectedMode,"DLAA (100% scale)\0DLSS Quality (70% in Heat)\0"))reshade::set_config_value(nullptr,section,"Mode",selectedMode);
  ImGui::Text("Active mode: %s",activeMode==1?"DLSS Quality":"DLAA");
  bool v=enabled.load();if(ImGui::Checkbox("Enable reconstruction (live)",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  bool j=exactJitter.load();if(ImGui::Checkbox("Exact jitter readback (diagnostic, slower)",&j)){exactJitter=j;reshade::set_config_value(nullptr,section,"ExactJitter",j);}
@@ -250,7 +250,7 @@ void Overlay(effect_runtime*){
   ImGui::Text("Input %s / Output %s",dimsText(lastInputDims.load()).c_str(),dimsText(screenDims.load()).c_str());
   ImGui::Text("Skipped scale: %u",srSkippedScale.load());
  }
- ImGui::TextUnformatted(emergency?"Emergency disabled (restart)":fault?"Reconstruction error: stock next frame (see ReShade.log)":activeMode==1?"TAA and approximately 67% scale. Set resolution before launch.":"TAA and 100% scale required.");
+ ImGui::TextUnformatted(emergency?"Emergency disabled (restart)":fault?"Reconstruction error: stock next frame (see ReShade.log)":activeMode==1?"TAA and 70% render scale (67% also accepted).":"TAA and 100% scale required.");
  ImGui::TextUnformatted("F9 emergency off (reconstruction only). No Neural Rendering.");
  ImGui::Separator();
  ImGui::TextUnformatted("Native post-processing (live; 100% = stock)");
