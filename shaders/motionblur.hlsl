@@ -3,12 +3,14 @@
 // weighting. This is a reconstruction, not byte-identical stock code.
 cbuffer LiveControls : register(b13) {
  float4 controls; // intensity, length, samples, rejection
- float4 renderer; // x: Remake mode, yzw reserved
+ float4 renderer; // x: Remake mode, y: silhouette protection, z: bright-trail protection
 };
 #define INTENSITY controls.x
 #define LENGTH controls.y
 #define SAMPLES controls.z
 #define REJECTION controls.w
+#define SILHOUETTE renderer.y
+#define BRIGHT_TRAILS renderer.z
 #ifndef ALTERNATE
 #define ALTERNATE 0
 #endif
@@ -59,6 +61,29 @@ float RejectTap(float2 p, float centerDepth, float2 centerVelocity, float cap, f
  float motionEdge=smoothstep(0.35,0.9,motionDelta);
  float keep=1.0-max(depthEdge*0.75,motionEdge*0.85);
  return lerp(1.0,max(0.005,keep*keep),saturate(REJECTION/100.0));
+}
+// Experimental sample protection, not a semantic vehicle or reflection mask.
+// Target background spill into slower foreground pixels and isolated bright
+// taps with differing motion; keep same-surface moving wheel samples eligible.
+float ProtectionWeight(float2 p,float centerDepth,float2 centerVelocity,float3 center,float3 tapColor){
+ if(SILHOUETTE<=0.0&&BRIGHT_TRAILS<=0.0)return 1.0;
+ uint dw,dh,vw,vh;Depth.GetDimensions(dw,dh);Velocity.GetDimensions(vw,vh);
+ int2 q=int2(p.x*horizontalScale,p.y);
+ if(any(q<0)||any(q>=int2(min(dw,vw),min(dh,vh))))return 1.0;
+ float d=Depth.Load(int3(q,0)).x;
+ float2 v=Velocity.Load(int3(q,0)).xy*localVelocityScale*screenSize*float2(0.25,-0.25);
+ float centerSpeed=length(centerVelocity),tapSpeed=length(v);
+ float depthEdge=smoothstep(0.025,0.15,abs(d-centerDepth)/max(0.1,max(abs(d),abs(centerDepth))));
+ float motionEdge=smoothstep(0.25,0.8,length(v-centerVelocity)/max(2.0,max(centerSpeed,tapSpeed)));
+ float slowCenter=smoothstep(0.1,0.65,(tapSpeed-centerSpeed)/max(2.0,tapSpeed));
+ float silhouette=depthEdge*motionEdge*slowCenter;
+ float c=max(0.0,dot(center,float3(0.2126,0.7152,0.0722)));
+ float t=max(0.0,dot(tapColor,float3(0.2126,0.7152,0.0722)));
+ float contrast=smoothstep(0.35,0.8,max(0.0,t-c)/max(0.05,max(t,c)));
+ // Only reject brighter, motion-disagreeing samples; do not darken entire
+ // reflection surfaces or suppress all blur around the player vehicle.
+ float bright=contrast*motionEdge;
+ return max(0.01,(1.0-saturate(SILHOUETTE/100.0)*silhouette)*(1.0-saturate(BRIGHT_TRAILS/100.0)*bright));
 }
 // Port of Shader-References/FF7-Remake-DX11/blur.hlsl
 // Source blob ce2e16463111f89def9232f49b80b4b7439f67e5.
@@ -128,10 +153,12 @@ float4 RemakeBlur(float2 p,float3 center) {
   }
   float3 linearColor=RemakeColor(tap,hi);
   float3 pointColor=Color.Load(int3(clamp(int2(tap),int2(0,0),hi),0)).rgb;
+  [branch] if(SILHOUETTE>0.0||BRIGHT_TRAILS>0.0)w*=ProtectionWeight(tap,d0,rawCenter,center,pointColor);
   sum+=lerp(linearColor,pointColor,rejection*smoothstep(0.15,0.65,boundary))*w;weight+=w;
  }
  float3 filtered=weight>1e-5?sum/weight:center;
- float coverage=lerp(1.0,saturate(weight/max(2.0,nominal*0.30)),rejection);
+ float protection=max(rejection,saturate(max(SILHOUETTE,BRIGHT_TRAILS)/100.0));
+ float coverage=lerp(1.0,saturate(weight/max(2.0,nominal*0.30)),protection);
  return float4(lerp(center,filtered,coverage),1);
 }
 float4 main(float4 position:SV_Position0):SV_Target0 {
@@ -205,14 +232,14 @@ float4 main(float4 position:SV_Position0):SV_Target0 {
    if(va) wa*=RejectTap(a,centerDepth,rawCenterVelocity,cap,scale);
    if(vb) wb*=RejectTap(b,centerDepth,rawCenterVelocity,cap,scale);
   }
-  if(va){float3 col=Color.Load(int3(int2(a),0)).rgb;sum+=col*wa;totalWeight+=wa;totalValid+=1.0;nativeSum+=col*oldWa;nativeWeight+=oldWa;}
-  if(vb){float3 col=Color.Load(int3(int2(b),0)).rgb;sum+=col*wb;totalWeight+=wb;totalValid+=1.0;nativeSum+=col*oldWb;nativeWeight+=oldWb;}
+  if(va){float3 col=Color.Load(int3(int2(a),0)).rgb;[branch] if(SILHOUETTE>0.0||BRIGHT_TRAILS>0.0)wa*=ProtectionWeight(a,centerDepth,rawCenterVelocity,center,col);sum+=col*wa;totalWeight+=wa;totalValid+=1.0;nativeSum+=col*oldWa;nativeWeight+=oldWa;}
+  if(vb){float3 col=Color.Load(int3(int2(b),0)).rgb;[branch] if(SILHOUETTE>0.0||BRIGHT_TRAILS>0.0)wb*=ProtectionWeight(b,centerDepth,rawCenterVelocity,center,col);sum+=col*wb;totalWeight+=wb;totalValid+=1.0;nativeSum+=col*oldWb;nativeWeight+=oldWb;}
  }
  float inv=1.0/max(totalValid,0.00001);
  float3 result=center*(1.0-totalWeight*inv)+sum*inv;
- [branch] if(REJECTION>0.0 && nativeWeight>1e-5) {
+ [branch] if((REJECTION>0.0||SILHOUETTE>0.0||BRIGHT_TRAILS>0.0) && nativeWeight>1e-5) {
   float3 filtered=totalWeight>1e-5?sum/max(totalWeight,1e-5):nativeSum/nativeWeight;
-  float blurCoverage=saturate(nativeWeight*inv)*lerp(1.0,saturate(totalWeight/max(1e-5,nativeWeight*0.30)),saturate(REJECTION/100.0));
+  float blurCoverage=saturate(nativeWeight*inv)*lerp(1.0,saturate(totalWeight/max(1e-5,nativeWeight*0.30)),saturate(max(REJECTION,max(SILHOUETTE,BRIGHT_TRAILS))/100.0));
   result=lerp(center,filtered,blurCoverage);
  }
  if(mode==3) result*=flat?float3(0.239294,1,0.239294):float3(1,0.239294,0);
