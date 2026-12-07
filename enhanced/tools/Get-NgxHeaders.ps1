@@ -1,12 +1,35 @@
-# Downloads the NVIDIA NGX headers the bridge compiles against (NVIDIA/DLSS v310.9.16, include/).
-# They are not vendored here: the DLSS SDK has its own license (https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt).
-param([Parameter(Mandatory)][string]$Destination, [string]$Tag = 'v310.9.16')
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# Official NVIDIA NGX SDK headers, pinned manifest avoids anonymous REST API quota.
+param([Parameter(Mandatory)][string]$Destination,[string]$Tag='v310.9.16')
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+if ($Tag -ne 'v310.9.16') { throw 'Update the pinned header manifest before changing SDK version' }
 New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-$list = Invoke-RestMethod "https://api.github.com/repos/NVIDIA/DLSS/contents/include?ref=$Tag" -UseBasicParsing
-foreach ($f in $list | Where-Object { $_.name -like '*.h' }) {
-    Invoke-WebRequest $f.download_url -OutFile (Join-Path $Destination $f.name) -UseBasicParsing
+$headers=@(
+    'nvsdk_ngx.h'
+    'nvsdk_ngx_defs.h'
+    'nvsdk_ngx_defs_dlssd.h'
+    'nvsdk_ngx_defs_dlssg.h'
+    'nvsdk_ngx_defs_vk.h'
+    'nvsdk_ngx_helpers.h'
+    'nvsdk_ngx_helpers_cuda.h'
+    'nvsdk_ngx_helpers_d3d.h'
+    'nvsdk_ngx_helpers_dlssd.h'
+    'nvsdk_ngx_helpers_dlssd_cuda.h'
+    'nvsdk_ngx_helpers_dlssd_d3d.h'
+    'nvsdk_ngx_helpers_dlssd_vk.h'
+    'nvsdk_ngx_helpers_dlssg.h'
+    'nvsdk_ngx_helpers_dlssg_d3d.h'
+    'nvsdk_ngx_helpers_dlssg_vk.h'
+    'nvsdk_ngx_helpers_vk.h'
+    'nvsdk_ngx_loader.h'
+    'nvsdk_ngx_params.h'
+    'nvsdk_ngx_params_dlssd.h'
+    'nvsdk_ngx_params_dlssg.h'
+    'nvsdk_ngx_standalone_common.h'
+    'nvsdk_ngx_standalone_cuda.h'
+    'nvsdk_ngx_vk.h'
+)
+foreach ($name in $headers) {
+    Invoke-WebRequest "https://raw.githubusercontent.com/NVIDIA/DLSS/$Tag/include/$name" -OutFile (Join-Path $Destination $name) -MaximumRetryCount 3 -RetryIntervalSec 2
 }
-"NGX headers ($Tag): $(@($list).Count) files in $Destination"
+Write-Host "Downloaded $($headers.Count) official NGX headers ($Tag)."
