@@ -19,7 +19,7 @@ Use the workflow "Build Heat Enhanced Alpha" on the heat-enhanced-alpha branch. 
 
 ## Alpha 0.2 — native controls and experimental protection
 
-Replace both main add-ons together. The DLAA companion keeps its existing filename and configuration section. DLAA at 100% render scale was previously validated; DLSS Quality at approximately 67% scale is experimental and requires restart after mode selection. No Neural Rendering.
+Replace both main add-ons together. The DLAA companion keeps its existing filename and configuration section. DLAA at 100% render scale was previously validated; DLSS Quality at 70% in Heat's menu (67% also accepted if configured externally) is experimental and requires restart after mode selection. No Neural Rendering.
 
 Native PostFX controls use exact captured shader SHA-256 identities and copy only the bound CB0 window into private GPU buffers, leaving the original shared ring buffer untouched. 100% preserves stock. Film grain defaults to 0% (tonemap PS 2C028EF1, CB0[7].xyz and enable bit 0x2). Stock TAA sharpening defaults to 0% (CS 12B6F754, CB0[23].y); DLAA already replaces this output. Native AO intensity defaults to 100% (CS 17C5D9E4, CB0[7].y), radius defaults to 100% (CB0[7].w), bounded 50–150%. The sample count and AO resolution are not changed. These overrides are not yet runtime validated. The second Clarity sharpening pass has not been mapped. For vanilla comparisons set grain/sharpening/AO intensity/radius to 100%. Check the patched-draw counters; if the bound window differs, the patch is skipped. F9 disables reconstruction, not PostFX.
 
