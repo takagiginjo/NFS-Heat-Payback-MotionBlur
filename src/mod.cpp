@@ -19,6 +19,7 @@ constexpr char section[]="NFSHeatNative";
 std::mutex mutex;
 int intensity=150, samples=32, blur_length=65;
 int rejection=50;
+int silhouette=0, bright_trails=0;
 int renderer_mode=1;
 bool enabled=true, active=false;
 int variant=2, active_variant=2;
@@ -76,7 +77,7 @@ template<class F> bool LiveDraw(command_list* cmd,F issue){
   if(found==buffers.end())return false;
   buffer=found->second;buffer->AddRef();
   values[0]=float(intensity);values[1]=float(blur_length);
-  values[2]=float(std::clamp(((samples+3)/4)*4,4,64));values[3]=float(rejection);values[4]=float(renderer_mode);
+  values[2]=float(std::clamp(((samples+3)/4)*4,4,64));values[3]=float(rejection);values[4]=float(renderer_mode);values[5]=float(silhouette);values[6]=float(bright_trails);
   if(++live_draws==1)log("[NFSHeat] Live controls bound to first motion blur draw.");
  }
  ID3D11Buffer* previous=nullptr;
@@ -123,7 +124,7 @@ bool CreatePipeline(device* dev,pipeline_layout,uint32_t count,const pipeline_su
 }
 void Overlay(effect_runtime*){
  std::scoped_lock lock(mutex);
- ImGui::TextUnformatted("NFS Heat Native Blur v0.11 - Remake comparison");
+ ImGui::TextUnformatted("NFS Heat Native Blur v0.12 alpha - protection experiment");
  if(ImGui::Checkbox("Use replacement blur (restart)",&enabled))reshade::set_config_value(nullptr,section,"Enabled",enabled);
  if(ImGui::Combo("Shader variant (restart)",&variant,"Primary only\0Secondary only\0Both\0"))reshade::set_config_value(nullptr,section,"Variant",variant);
  if(ImGui::Combo("Renderer (live)",&renderer_mode,"Heat native v0.7\0FF7 Remake style\0"))reshade::set_config_value(nullptr,section,"Renderer",renderer_mode);
@@ -131,6 +132,9 @@ void Overlay(effect_runtime*){
  if(ImGui::SliderInt("Length (live)",&blur_length,25,400,"%d%%"))reshade::set_config_value(nullptr,section,"Length",blur_length);
  if(ImGui::SliderInt("Maximum samples (live)",&samples,4,64))reshade::set_config_value(nullptr,section,"Samples",samples);
  if(ImGui::SliderInt("Anti-ghosting (live)",&rejection,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"Rejection",rejection);
+ if(ImGui::SliderInt("Silhouette protection (experimental)",&silhouette,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"Silhouette",silhouette);
+ if(ImGui::SliderInt("Bright-trail rejection (experimental)",&bright_trails,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"BrightTrails",bright_trails);
+ ImGui::TextUnformatted("Experimental: no semantic car or reflection mask; 0% retains baseline.");
  ImGui::TextUnformatted("Remake: centered local velocity, bilinear taps, normalized depth weights.");
  ImGui::Text("Primary: %s | Patched: %u",active?"ready":"stock",applied);
  ImGui::Text("Secondary: %s | Patched: %u",alternate?"ready":"stock",alternate_applied);
@@ -154,6 +158,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  active_variant=variant=std::clamp(variant,0,2);
  reshade::get_config_value(nullptr,section,"Rejection",rejection);
  rejection=std::clamp(rejection,0,100);
+ reshade::get_config_value(nullptr,section,"Silhouette",silhouette);silhouette=std::clamp(silhouette,0,100);
+ reshade::get_config_value(nullptr,section,"BrightTrails",bright_trails);bright_trails=std::clamp(bright_trails,0,100);
  reshade::get_config_value(nullptr,section,"Renderer",renderer_mode);
  renderer_mode=std::clamp(renderer_mode,0,1);
  active=enabled&&active_variant!=1;alternate=enabled&&active_variant!=0;
