@@ -25,7 +25,7 @@ struct Patch {
   if(FAILED(HeatBridge::CreateIsolatedContextState(d,&isolated)))return false;
   const char* code=R"(
 RWByteAddressBuffer dst : register(u0);
-cbuffer Settings:register(b0){uint kind;float scale;uint2 pad;}
+cbuffer Settings:register(b0){uint kind;float scale;float radius;uint pad;}
 [numthreads(1,1,1)]void main(){
  if(kind==0){
   uint3 v=dst.Load3(112); // cb0[7].xyz
@@ -35,6 +35,7 @@ cbuffer Settings:register(b0){uint kind;float scale;uint2 pad;}
   dst.Store(372,asuint(asfloat(dst.Load(372))*scale)); // cb0[23].y
  }else{
   dst.Store(116,asuint(asfloat(dst.Load(116))*scale)); // cb0[7].y
+  dst.Store(124,asuint(asfloat(dst.Load(124))*radius)); // cb0[7].w, sample offset scale
  }
 })";
   ComPtr<ID3DBlob> blob,errors;
@@ -54,8 +55,8 @@ cbuffer Settings:register(b0){uint kind;float scale;uint2 pad;}
   }
   return true;
  }
- template<class Issue> bool apply(ID3D11DeviceContext* ctx,Kind kind,int percent,Issue issue){
-  if(percent==100)return false;
+ template<class Issue> bool apply(ID3D11DeviceContext* ctx,Kind kind,int percent,Issue issue,int radius=100){
+  if(percent==100&&(kind!=Kind::AO||radius==100))return false;
   const bool ps=kind==Kind::Grain;const UINT size=ps?256:512;
   ComPtr<ID3D11DeviceContext1> c;if(FAILED(ctx->QueryInterface(IID_PPV_ARGS(&c))))return false;
   ComPtr<ID3D11Buffer> orig;UINT first=0,count=0;
@@ -73,7 +74,7 @@ cbuffer Settings:register(b0){uint kind;float scale;uint2 pad;}
    c->ClearState();
    D3D11_BOX box{};box.left=first*16;box.right=box.left+size;box.bottom=box.back=1;
    c->CopySubresourceRegion(slot.scratch.Get(),0,0,0,0,orig.Get(),0,&box);
-   struct {UINT kind;float scale;UINT pad[2];} v{static_cast<UINT>(kind),std::clamp(percent,0,200)/100.0f,{0,0}};
+   struct {UINT kind;float scale,radius;UINT pad;} v{static_cast<UINT>(kind),std::clamp(percent,0,200)/100.0f,std::clamp(radius,50,150)/100.0f,0};
    c->UpdateSubresource(settings.Get(),0,nullptr,&v,0,0);
    c->CSSetShader(shader.Get(),nullptr,0);c->CSSetConstantBuffers(0,1,settings.GetAddressOf());
    c->CSSetUnorderedAccessViews(0,1,slot.uav.GetAddressOf(),nullptr);c->Dispatch(1,1,1);
