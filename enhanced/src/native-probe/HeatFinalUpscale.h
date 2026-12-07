@@ -6,6 +6,14 @@
 namespace HeatFinal {
 using Microsoft::WRL::ComPtr;
 using HeatShadow::check;
+// The bridge's ComputeBindings guard restores CS only. Never call ClearState
+// here, which would erase the original PS, render targets and UI bindings.
+inline void clearCompute(ID3D11DeviceContext* c){
+ ID3D11ShaderResourceView* srvs[128]{};ID3D11UnorderedAccessView* uavs[64]{};
+ ID3D11Buffer* cb[14]{};ID3D11SamplerState* samplers[16]{};
+ c->CSSetShader(nullptr,nullptr,0);c->CSSetShaderResources(0,128,srvs);
+ c->CSSetUnorderedAccessViews(0,64,uavs,nullptr);c->CSSetConstantBuffers(0,14,cb);c->CSSetSamplers(0,16,samplers);
+}
 struct Bridge {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11Texture2D> depth,motion;
@@ -69,8 +77,8 @@ struct Bridge {
         const bool r11=ud.Format==DXGI_FORMAT_R11G11B10_FLOAT,f16=ud.Format==DXGI_FORMAT_R16G16B16A16_FLOAT;
         if(td.Width!=width||td.Height!=height||(!r11&&!f16))throw std::runtime_error("SR raw output mismatch fmt="+std::to_string(ud.Format));
         ComPtr<ID3D11Resource> tr,hr;target->GetResource(&tr);if(history)history->GetResource(&hr);
-        if(tr.Get()==hr.Get())throw std::runtime_error("SR refusing to alter TAA history");
-        HeatBridge::ComputeBindings guard(c);HeatShadow::clearBackendBindings(c);
+        if(!history||tr.Get()==hr.Get())throw std::runtime_error("SR refusing to alter TAA history");
+        HeatBridge::ComputeBindings guard(c);clearCompute(c);
         c->CSSetShader(r11?rawCopy.Get():rawCopy4.Get(),nullptr,0);c->CSSetShaderResources(0,1,rawColor.GetAddressOf());
         c->CSSetUnorderedAccessViews(0,1,target.GetAddressOf(),nullptr);c->Dispatch((width+7)/8,(height+7)/8,1);
     }
@@ -91,7 +99,7 @@ struct Bridge {
         if(inputView.Format!=DXGI_FORMAT_R10G10B10A2_UNORM)throw std::runtime_error("SR requires captured linear LDR tonemap format, got "+std::to_string(inputView.Format));
         auto& b=HeatShadow::instance();std::string result;
         {
-            HeatBridge::ComputeBindings saved(c);HeatShadow::clearBackendBindings(c);
+            HeatBridge::ComputeBindings saved(c);clearCompute(c);
             c->CSSetShaderResources(0,1,depthSrv.GetAddressOf());c->CSSetShaderResources(1,1,motionSrv.GetAddressOf());
             c->CSSetShaderResources(3,1,input.GetAddressOf());UINT zero=0,count=32;
             c->CSSetConstantBuffers1(0,1,taaConstants.GetAddressOf(),&zero,&count);
