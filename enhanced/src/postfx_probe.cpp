@@ -50,7 +50,7 @@ void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject*
 void DestroyPipeline(device*,pipeline p){std::scoped_lock g(lock);auto i=shaders.find(p.handle);if(i!=shaders.end()){bytesStored-=i->second.bytes.size();shaders.erase(i);}}
 void tex(std::ostream& out,ID3D11View* view){
  if(!view){out<<" none";return;}
- ComPtr<ID3D11Resource> r;view->GetResource(&r);ComPtr<ID3D11Texture2D> t;
+ ComPtr<ID3D11Resource> r;view->GetResource(&r);out<<" resource="<<r.Get();ComPtr<ID3D11Texture2D> t;
  if(SUCCEEDED(r.As(&t))){D3D11_TEXTURE2D_DESC d{};t->GetDesc(&d);out<<" "<<d.Width<<"x"<<d.Height<<" fmt="<<d.Format<<" mips="<<d.MipLevels<<" array="<<d.ArraySize;}
  else out<<" non-2D";
 }
@@ -88,12 +88,17 @@ void capture(command_list* cmd,bool cs,uint32_t a,uint32_t b,uint32_t z){
    if(!cb)continue;
    D3D11_BUFFER_DESC d{};cb->GetDesc(&d);
    meta<<"b"<<i<<" bytes="<<d.ByteWidth<<" first16="<<first<<" count16="<<count<<"\n";
-   if(!d.ByteWidth||d.ByteWidth>65536)continue;
-   D3D11_BUFFER_DESC sd{};sd.ByteWidth=d.ByteWidth;sd.Usage=D3D11_USAGE_STAGING;sd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+   // D3D11.1 Frostbite binds subranges of 1 MiB ring buffers.
+   // Capture only the active window, not the entire allocation.
+   uint64_t offset=uint64_t(first)*16, length=count?uint64_t(count)*16:d.ByteWidth;
+   if(!length||length>65536||offset+length>d.ByteWidth)continue;
+   D3D11_BUFFER_DESC sd{};sd.ByteWidth=static_cast<UINT>(length);sd.Usage=D3D11_USAGE_STAGING;sd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
    ComPtr<ID3D11Buffer> staging;if(FAILED(dev->CreateBuffer(&sd,nullptr,&staging)))continue;
-   c->CopyResource(staging.Get(),cb.Get());D3D11_MAPPED_SUBRESOURCE m{};
+   if(offset==0&&length==d.ByteWidth)c->CopyResource(staging.Get(),cb.Get());
+   else{D3D11_BOX box{};box.left=static_cast<UINT>(offset);box.right=static_cast<UINT>(offset+length);box.bottom=box.back=1;c->CopySubresourceRegion(staging.Get(),0,0,0,0,cb.Get(),0,&box);}
+   D3D11_MAPPED_SUBRESOURCE m{};
    if(FAILED(c->Map(staging.Get(),0,D3D11_MAP_READ,0,&m)))continue;
-   std::vector<unsigned char> data(d.ByteWidth);memcpy(data.data(),m.pData,data.size());c->Unmap(staging.Get(),0);
+   std::vector<unsigned char> data(static_cast<size_t>(length));memcpy(data.data(),m.pData,data.size());c->Unmap(staging.Get(),0);
    std::ofstream raw(stem.string()+"_b"+std::to_string(i)+".bin",std::ios::binary);raw.write(reinterpret_cast<const char*>(data.data()),data.size());
   }
   ++captures;
