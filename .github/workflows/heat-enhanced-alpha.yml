@@ -45,7 +45,7 @@ jobs:
         shell: pwsh
         run: |
           $sdk="$env:RUNNER_TEMP/reshade"; $ngx="$env:RUNNER_TEMP/ngx"
-          & cl.exe /nologo /std:c++20 /EHsc /O2 /MD /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" "/I$ngx" enhanced/src/companion.cpp "$ngx/nvsdk_ngx_d.lib" d3d11.lib dxgi.lib dxguid.lib user32.lib bcrypt.lib d3dcompiler.lib /link /OUT:dist/main/NFSHeatDLAA.addon64
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MD /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" "/I$ngx" enhanced/src/companion.cpp "$ngx/nvsdk_ngx_d.lib" d3d11.lib dxgi.lib dxguid.lib user32.lib bcrypt.lib d3dcompiler.lib advapi32.lib /link /OUT:dist/main/NFSHeatDLAA.addon64
           if ($LASTEXITCODE) { throw 'DLAA companion compilation failed' }
           Copy-Item "$ngx/nvngx_dlss.dll" dist/main/
       - name: Compile post-processing diagnostic
