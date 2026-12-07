@@ -6,6 +6,15 @@
 namespace HeatFinal {
 using Microsoft::WRL::ComPtr;
 using HeatShadow::check;
+// Heat's menu uses 10% increments. Permit both conventional Quality
+// resolution and the nearest selectable 70%, including alignment rounding.
+// This is a requested Quality preset; NGX acceptance remains authoritative.
+inline bool qualityDimensions(UINT w,UINT h,UINT ow,UINT oh){
+ if(!w||!h||ow<=w||oh<=h)return false;
+ auto near=[](float r){return r>=0.645f&&r<=0.715f;};
+ return near(float(w)/ow)&&near(float(h)/oh)&&
+        std::abs(float(w)/ow-float(h)/oh)<=0.02f;
+}
 // The bridge's ComputeBindings guard restores CS only. Never call ClearState
 // here, which would erase the original PS, render targets and UI bindings.
 inline void clearCompute(ID3D11DeviceContext* c){
@@ -94,7 +103,7 @@ struct Bridge {
             return "SKIP"; }   // e.g. the same shader's half-res copy for bloom: keep waiting for the full-size pass
         pending=false;
         // Quality: allow small rounding differences in the game render scale, never native/downscale.
-        if(std::abs(float(width)/od.Width-2.0f/3.0f)>.025f || std::abs(float(height)/od.Height-2.0f/3.0f)>.025f)throw std::runtime_error("SR expected approximately 67% render scale");
+        if(!qualityDimensions(width,height,od.Width,od.Height))throw std::runtime_error("SR expected 67-70% render scale (70% in Heat menu)");
         D3D11_SHADER_RESOURCE_VIEW_DESC inputView{};input->GetDesc(&inputView);
         if(inputView.Format!=DXGI_FORMAT_R10G10B10A2_UNORM)throw std::runtime_error("SR requires captured linear LDR tonemap format, got "+std::to_string(inputView.Format));
         auto& b=HeatShadow::instance();std::string result;
