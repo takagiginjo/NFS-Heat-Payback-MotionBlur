@@ -368,18 +368,20 @@ if(id.x<w&&id.y<h)outputColor[id.xy]=float4(inputColor.Load(int3(id.xy,0)).rgb,1
             if(SUCCEEDED(res[i].As(&t)))t->GetDesc(&td[i]);D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};uav[i]->GetDesc(&ud);vf[i]=ud.Format;}
         auto ok=[&](int i){return uav[i]&&td[i].Width==width&&td[i].Height==height&&
             (vf[i]==DXGI_FORMAT_R11G11B10_FLOAT||vf[i]==DXGI_FORMAT_R16G16B16A16_FLOAT);};
+        // Verified for CS_12B6F754 (11556 bytes), captured on Heat.
+        // Disassembly stores unsharpened temporal history to u3, then applies
+        // the CB0[23].y neighbor sharpening operation and stores display to u2.
+        // u0 is the encoded velocity history. Never write either history UAV.
         if(displaySlot<0){
             std::ostringstream diag;diag<<"display UAVs:";
             for(int i=0;i<8;++i)if(uav[i])diag<<" u"<<i<<"="<<td[i].Width<<"x"<<td[i].Height<<"/tex"<<td[i].Format<<"/view"<<vf[i]<<"/res"<<res[i].Get();
-            // history = another UAV aliasing nothing we write; pick the first matching slot whose resource is unique
-            unsigned candidates=0;
-            for(int i:{2,0,1,4,5,6,7}){if(!ok(i))continue;bool unique=true;
-                for(int j=0;j<8;++j)if(j!=i&&res[j]&&res[j].Get()==res[i].Get())unique=false;
-                if(unique){displaySlot=i;++candidates;}}
-            if(candidates!=1){displaySlot=-1;throw std::runtime_error(diag.str()+" ambiguous display UAV: trace required");}
-            diag<<" chosen=u"<<displaySlot;HeatShadow::lastDisplayDiag()=diag.str();
-            if(displaySlot<0)throw std::runtime_error(diag.str());
+            if(!ok(2)||!ok(3)||!uav[0]||res[2].Get()==res[3].Get()||res[2].Get()==res[0].Get())
+                throw std::runtime_error(diag.str()+" captured TAA output layout mismatch");
+            displaySlot=2;
+            HeatShadow::lastDisplayDiag()=diag.str()+" chosen=u2 (verified shader store order)";
         }
+        if(!ok(3)||!uav[0]||res[2].Get()==res[3].Get()||res[2].Get()==res[0].Get())
+            throw std::runtime_error("TAA history/display layout changed");
         if(!ok(displaySlot))throw std::runtime_error("display slot changed format/size");
         HeatBridge::ContextStateGuard guard(c.Get(),isolated.Get());clearBackendBindings(c.Get());
         c->CSSetShader(vf[displaySlot]==DXGI_FORMAT_R11G11B10_FLOAT?copyBack.Get():copyBack4.Get(),nullptr,0);
