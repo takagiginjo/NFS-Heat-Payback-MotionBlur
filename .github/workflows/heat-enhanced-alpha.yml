@@ -1,0 +1,66 @@
+name: Build Heat Enhanced Alpha
+on:
+  workflow_dispatch:
+  push:
+    branches: [heat-enhanced-alpha]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch ReShade 6.8.0
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.8.0 --recurse-submodules --shallow-submodules https://github.com/crosire/reshade.git "$env:RUNNER_TEMP/reshade"
+          if ($LASTEXITCODE) { throw 'ReShade SDK clone failed' }
+      - name: Fetch official NVIDIA NGX SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $ngx="$env:RUNNER_TEMP/ngx"
+          ./enhanced/tools/Get-NgxHeaders.ps1 -Destination $ngx -Tag v310.9.16
+          $prefix='https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64'
+          Invoke-WebRequest "$prefix/x64/nvsdk_ngx_d.lib" -OutFile "$ngx/nvsdk_ngx_d.lib"
+          Invoke-WebRequest "$prefix/rel/nvngx_dlss.dll" -OutFile "$ngx/nvngx_dlss.dll"
+          if ((Get-FileHash "$ngx/nvngx_dlss.dll" -Algorithm SHA256).Hash -ne 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E') { throw 'DLSS runtime hash mismatch' }
+      - name: Compile unchanged motion blur
+        shell: pwsh
+        run: |
+          $sdk="$env:RUNNER_TEMP/reshade"
+          New-Item -ItemType Directory -Force dist/main,dist/diagnostics | Out-Null
+          $fxc=Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'FXC not found' }
+          & $fxc.FullName /nologo /T ps_5_0 /E main /O3 /Fh src/blur_default.inc /Vn kBlurDefault shaders/motionblur.hlsl
+          if ($LASTEXITCODE) { throw 'Primary shader compile failed' }
+          & $fxc.FullName /nologo /T ps_5_0 /E main /O3 /D ALTERNATE=1 /Fh src/blur_alternate.inc /Vn kBlurAlternate shaders/motionblur.hlsl
+          if ($LASTEXITCODE) { throw 'Alternate shader compile failed' }
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" src/mod.cpp d3d11.lib user32.lib /link /OUT:dist/main/NFSHeatNativeBlur.addon64
+          if ($LASTEXITCODE) { throw 'Motion blur compile failed' }
+      - name: Compile DLAA companion
+        shell: pwsh
+        run: |
+          $sdk="$env:RUNNER_TEMP/reshade"; $ngx="$env:RUNNER_TEMP/ngx"
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MD /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" "/I$ngx" enhanced/src/companion.cpp "$ngx/nvsdk_ngx_d.lib" d3d11.lib dxgi.lib dxguid.lib user32.lib bcrypt.lib d3dcompiler.lib /link /OUT:dist/main/NFSHeatDLAA.addon64
+          if ($LASTEXITCODE) { throw 'DLAA companion compilation failed' }
+          Copy-Item "$ngx/nvngx_dlss.dll" dist/main/
+      - name: Compile post-processing diagnostic
+        shell: pwsh
+        run: |
+          $sdk="$env:RUNNER_TEMP/reshade"
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" enhanced/src/postfx_probe.cpp d3d11.lib d3dcompiler.lib user32.lib dxguid.lib /link /OUT:dist/diagnostics/NFSHeatPostFXProbe.addon64
+          if ($LASTEXITCODE) { throw 'PostFX probe compile failed' }
+      - name: Package and manifest
+        shell: pwsh
+        run: |
+          Copy-Item enhanced/README.md,enhanced/LICENSE-upstream.txt dist/
+          Get-ChildItem dist -Recurse -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $($_.Path.Substring((Resolve-Path dist).Path.Length+1))" } | Set-Content dist/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NFSHeat-Enhanced-alpha-0.1
+          path: dist/
+          if-no-files-found: error
