@@ -19,13 +19,19 @@
 #include <include/reshade.hpp>
 #include "native-probe/HeatShadowBackend.h"
 #include "native-probe/HeatFinalUpscale.h"
+#include "HeatPostFX.h"
 using namespace reshade::api;
 using Event=reshade::addon_event;
 namespace {
 constexpr char section[]="NFSHeatDLAA";
 constexpr char taaHash[]="7fe6a999adba33b288fee8a16285266d4b08fc8963ac026430afb418c9c3d837";
 std::mutex lock;
-std::unordered_set<uint64_t> targets,tonemapTargets,finalTargets;
+std::unordered_set<uint64_t> targets,tonemapTargets,finalTargets,aoTargets;
+constexpr char aoHash[]="46f64066a459c7f8791ef1b3fa6b7adf5dc536e95e8608e3e349c66935566f03";
+HeatPostFX::Patch postFX;
+std::atomic<int> grain{0},sharp{0},ao{100};
+std::atomic<unsigned> grainDraws{0},sharpDraws{0},aoDraws{0},postSkips{0};
+std::atomic<bool> postFault{false};
 constexpr char tmHash[]="6a05f85f0a95fc9d66f82bba02e121376342da4f8d6a3e60c8cde4236fadb394";
 constexpr char finalHash[]="154d83ae0a470897c15fb631fe4773951174cb00b37c96f9fe2fcf088f81c86b";
 constexpr char finalNativeHash[]="05be27d52d01a67d99d09872100014921b9f050a25831440545150cad953d1b3";
@@ -62,26 +68,42 @@ void InitPipeline(device* dev,pipeline_layout,uint32_t n,const pipeline_subobjec
   if((type!=pipeline_subobject_type::compute_shader&&type!=pipeline_subobject_type::pixel_shader)||objs[i].count!=1||!objs[i].data)continue;
   const auto& sd=*static_cast<const shader_desc*>(objs[i].data);
   if(type==pipeline_subobject_type::compute_shader&&sd.code_size==11556&&sha256(sd.code,sd.code_size)==taaHash){std::scoped_lock guard(lock);targets.insert(p.handle);log("[HeatDLAA] Captured driving TAA CS_12B6F754 identified.");}
-  else if(activeMode==1&&type==pipeline_subobject_type::pixel_shader){
+  else if(type==pipeline_subobject_type::compute_shader&&sd.code_size==15092&&sha256(sd.code,sd.code_size)==aoHash){std::scoped_lock guard(lock);aoTargets.insert(p.handle);log("[HeatPostFX] Native AO generator identified.");}
+  else if(type==pipeline_subobject_type::pixel_shader&&(sd.code_size==3640||activeMode==1)){
    auto hash=sha256(sd.code,sd.code_size);std::scoped_lock guard(lock);
    if(hash==tmHash){tonemapTargets.insert(p.handle);log("[HeatSR] Tonemap identified.");}
    if(hash==finalHash||hash==finalNativeHash){finalTargets.insert(p.handle);log("[HeatSR] Final compositor identified.");}
   }
  }
 }
-void DestroyPipeline(device*,pipeline p){std::scoped_lock guard(lock);targets.erase(p.handle);tonemapTargets.erase(p.handle);finalTargets.erase(p.handle);}
+void DestroyPipeline(device*,pipeline p){std::scoped_lock guard(lock);targets.erase(p.handle);tonemapTargets.erase(p.handle);finalTargets.erase(p.handle);aoTargets.erase(p.handle);}
+template<class Issue> bool PostOverride(ID3D11DeviceContext* c,HeatPostFX::Kind kind,int percent,std::atomic<unsigned>& counter,Issue issue){
+ if(postFault||percent==100)return false;
+ try{
+  bool changed=postFX.apply(c,kind,percent,issue);
+  if(changed){if(++counter==1)log("[HeatPostFX] Native override applied, kind="+std::to_string(static_cast<unsigned>(kind)));}
+  else if(++postSkips==1)log("[HeatPostFX] Override skipped: unsupported constant window or GPU resource creation.");
+  return changed;
+ }catch(const std::exception& e){postFault=true;log(std::string("[HeatPostFX] Overrides suspended: ")+e.what());}
+ catch(...){postFault=true;log("[HeatPostFX] Overrides suspended: exception.");}
+ return false;
+}
 bool Dispatch(command_list* cmd,uint32_t x,uint32_t y,uint32_t z){
- if(inside||fault||emergency||cmd->get_device()->get_api()!=device_api::d3d11||z!=1)return false;
+ if(inside||cmd->get_device()->get_api()!=device_api::d3d11||z!=1)return false;
  auto* c=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
  if(!c||c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
  Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs;c->CSGetShader(&cs,nullptr,nullptr);
- {std::scoped_lock guard(lock);if(!cs||!targets.count(reinterpret_cast<uint64_t>(cs.Get())))return false;}
- ++matches;
+ bool isAO=false;
+ {std::scoped_lock guard(lock);auto h=reinterpret_cast<uint64_t>(cs.Get());if(!cs)return false;isAO=aoTargets.count(h)!=0;if(!isAO&&!targets.count(h))return false;}
  Guard guard;
+ if(isAO)return PostOverride(c,HeatPostFX::Kind::AO,ao.load(),aoDraws,[&]{c->Dispatch(x,y,z);});
+ ++matches;
+ auto stockTAA=[&]{return PostOverride(c,HeatPostFX::Kind::Sharpen,sharp.load(),sharpDraws,[&]{c->Dispatch(x,y,z);});};
+ if(fault||emergency)return stockTAA();
  const auto now=GetTickCount64();
  DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
- if(pid==GetCurrentProcessId()&&(GetAsyncKeyState(VK_F9)&0x8000)){emergency=true;log("[HeatDLAA] F9 emergency off until restart.");return false;}
- if(!enabled.load()){lastEnabled=false;if(activeMode==1){HeatFinal::instance().pending=false;srChainSeen=false;srTonemapResource.Reset();}return false;}
+ if(pid==GetCurrentProcessId()&&(GetAsyncKeyState(VK_F9)&0x8000)){emergency=true;log("[HeatDLAA] F9 emergency off until restart.");return stockTAA();}
+ if(!enabled.load()){lastEnabled=false;if(activeMode==1){HeatFinal::instance().pending=false;srChainSeen=false;srTonemapResource.Reset();}return stockTAA();}
  // Captured shader has 8x8 threads. Only evaluate a full-size dispatch.
  { Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> v;c->CSGetShaderResources(3,1,&v);if(!v)return false;Microsoft::WRL::ComPtr<ID3D11Resource> r;v->GetResource(&r);Microsoft::WRL::ComPtr<ID3D11Texture2D> t;if(FAILED(r.As(&t)))return false;D3D11_TEXTURE2D_DESC d{};t->GetDesc(&d);if(x!=(d.Width+7)/8||y!=(d.Height+7)/8)return false; }
  auto& backend=HeatShadow::instance();
@@ -96,11 +118,11 @@ bool Dispatch(command_list* cmd,uint32_t x,uint32_t y,uint32_t z){
    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> c1;HeatShadow::check(c->QueryInterface(IID_PPV_ARGS(&c1)),"SR context1");
    sr.capture(c1.Get());srCapturedAt=now;++srTaa;
    if(srTaa==1)log("[HeatSR] TAA inputs captured "+std::to_string(sr.width)+"x"+std::to_string(sr.height)+"; observing native output chain.");
-   if(!srChainSeen)return false;
+   if(!srChainSeen)return stockTAA();
    c->Dispatch(x,y,z);issued=true;sr.rawAfterTaa(c1.Get());
   }catch(const std::exception& e){fault=true;sr.pending=false;log(std::string("[HeatSR] FAIL: ")+e.what());}
   catch(...){fault=true;sr.pending=false;log("[HeatSR] FAIL: unknown capture exception");}
-  return issued;
+  return issued||stockTAA();
  }
  try{
   Microsoft::WRL::ComPtr<ID3D11Device> d;c->GetDevice(&d);
@@ -111,7 +133,7 @@ bool Dispatch(command_list* cmd,uint32_t x,uint32_t y,uint32_t z){
   if(backend.display(c)){++replaced;if(replaced==1||replaced%600==0)log("[HeatDLAA] DLAA output copied: "+HeatShadow::lastDisplayDiag());}
  }catch(const std::exception& e){fault=true;backend.failed=true;log(std::string("[HeatDLAA] FAIL, stock TAA retained: ")+e.what());}
  catch(...){fault=true;backend.failed=true;log("[HeatDLAA] FAIL, stock TAA retained: unknown exception");}
- return issued;
+ return issued||stockTAA();
 }
 template<class Draw> bool FinalDraw(command_list* cmd,uint32_t count,uint32_t instances,Draw draw){
  if(inside||activeMode!=1||!enabled||fault||emergency||count<3||count>6||instances!=1||cmd->get_device()->get_api()!=device_api::d3d11)return false;
@@ -153,14 +175,23 @@ template<class Draw> bool FinalDraw(command_list* cmd,uint32_t count,uint32_t in
  catch(...){fault=true;sr.pending=false;log("[HeatSR] FAIL: unknown compose exception");}
  return issued;
 }
+template<class Draw> bool GrainDraw(command_list* cmd,uint32_t count,uint32_t instances,Draw draw){
+ if(inside||grain==100||postFault||count<3||count>6||instances!=1||cmd->get_device()->get_api()!=device_api::d3d11)return false;
+ auto* c=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());if(!c||c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
+ Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;c->PSGetShader(&ps,nullptr,nullptr);
+ {std::scoped_lock guard(lock);if(!ps||!tonemapTargets.count(reinterpret_cast<uint64_t>(ps.Get())))return false;}
+ Guard guard;
+ return PostOverride(c,HeatPostFX::Kind::Grain,grain.load(),grainDraws,[&]{draw(c);});
+}
 bool DrawEvent(command_list* cmd,uint32_t n,uint32_t i,uint32_t first,uint32_t fi){
- return FinalDraw(cmd,n,i,[&](ID3D11DeviceContext* c){c->DrawInstanced(n,i,first,fi);});
+ auto draw=[&](ID3D11DeviceContext* c){c->DrawInstanced(n,i,first,fi);};return FinalDraw(cmd,n,i,draw)||GrainDraw(cmd,n,i,draw);
 }
 bool DrawIndexedEvent(command_list* cmd,uint32_t n,uint32_t i,uint32_t first,int32_t base,uint32_t fi){
- return FinalDraw(cmd,n,i,[&](ID3D11DeviceContext* c){c->DrawIndexedInstanced(n,i,first,base,fi);});
+ auto draw=[&](ID3D11DeviceContext* c){c->DrawIndexedInstanced(n,i,first,base,fi);};return FinalDraw(cmd,n,i,draw)||GrainDraw(cmd,n,i,draw);
 }
 void DestroyDevice(device* dev){
  if(dev->get_api()!=device_api::d3d11)return;
+ if(postFX.device.Get()==reinterpret_cast<ID3D11Device*>(dev->get_native()))postFX=HeatPostFX::Patch{};
  auto& b=HeatShadow::instance();
  if(b.device.Get()==reinterpret_cast<ID3D11Device*>(dev->get_native())){b.shutdown();b=HeatShadow::Backend{};lastEnabled=false;HeatFinal::instance()=HeatFinal::Bridge{};srChainSeen=false;srTonemapResource.Reset();}
 }
@@ -173,7 +204,16 @@ void Overlay(effect_runtime*){
  ImGui::Text("TAA matches: %u | Evaluated: %u | Replaced: %u",matches.load(),evaluated.load(),replaced.load());
  if(activeMode==1)ImGui::Text("SR TAA: %u | Tonemap: %u | Final: %u",srTaa.load(),srTonemap.load(),srFinal.load());
  ImGui::TextUnformatted(emergency?"Emergency disabled (restart)":fault?"Reconstruction error: stock next frame (see ReShade.log)":activeMode==1?"TAA and approximately 67% scale. Set resolution before launch.":"TAA and 100% scale required.");
- ImGui::TextUnformatted("F9 emergency off. No Neural Rendering.");
+ ImGui::TextUnformatted("F9 emergency off (reconstruction only). No Neural Rendering.");
+ ImGui::Separator();
+ ImGui::TextUnformatted("Native post-processing (live; 100% = stock)");
+ auto slider=[&](const char* label,const char* key,std::atomic<int>& setting,int max){int n=setting.load();if(ImGui::SliderInt(label,&n,0,max,"%d%%")){setting=n;reshade::set_config_value(nullptr,section,key,n);}};
+ slider("Film grain","FilmGrain",grain,100);slider("Stock TAA sharpening","StockSharpening",sharp,200);
+ slider("Native AO intensity (experimental)","AOIntensity",ao,200);
+ ImGui::Text("Patched draws: grain %u | sharpening %u | AO %u",grainDraws.load(),sharpDraws.load(),aoDraws.load());
+ ImGui::Text("Skipped overrides: %u",postSkips.load());
+ if(postFault)ImGui::TextUnformatted("PostFX suspended after exception; restart.");
+ ImGui::TextUnformatted("DLAA bypasses TAA sharpening. Clarity filter not mapped.");
 }
 }
 extern "C" __declspec(dllexport) const char* NAME="NFS Heat DLAA Companion";
@@ -185,14 +225,15 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  try{auto path=std::filesystem::path(exe).parent_path()/L"HeatNGX";std::filesystem::create_directories(path);dataDir=path.wstring();}
  catch(...){reshade::unregister_addon(addon,reshade_module);return false;}
  bool v=false,j=false;reshade::get_config_value(nullptr,section,"Enabled",v);reshade::get_config_value(nullptr,section,"ExactJitter",j);enabled=v;exactJitter=j;reshade::get_config_value(nullptr,section,"Mode",selectedMode);activeMode=selectedMode=std::clamp(selectedMode,0,1);
+ int p=0;reshade::get_config_value(nullptr,section,"FilmGrain",p);grain=std::clamp(p,0,100);p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);p=100;reshade::get_config_value(nullptr,section,"AOIntensity",p);ao=std::clamp(p,0,200);
  reshade::register_event<Event::init_pipeline>(InitPipeline);reshade::register_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::register_event<Event::dispatch>(Dispatch);reshade::register_event<Event::destroy_device>(DestroyDevice);
- if(activeMode==1){reshade::register_event<Event::draw>(DrawEvent);reshade::register_event<Event::draw_indexed>(DrawIndexedEvent);}
+ reshade::register_event<Event::draw>(DrawEvent);reshade::register_event<Event::draw_indexed>(DrawIndexedEvent);
  reshade::register_overlay("NFS Heat DLAA Companion",Overlay);log("[HeatDLAA] Companion initialized; waiting for verified TAA pass.");return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){
- if(activeMode==1){reshade::unregister_event<Event::draw>(DrawEvent);reshade::unregister_event<Event::draw_indexed>(DrawIndexedEvent);}
+ reshade::unregister_event<Event::draw>(DrawEvent);reshade::unregister_event<Event::draw_indexed>(DrawIndexedEvent);
  reshade::unregister_overlay("NFS Heat DLAA Companion",Overlay);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);reshade::unregister_event<Event::destroy_device>(DestroyDevice);
- HeatShadow::instance().shutdown();HeatFinal::instance()=HeatFinal::Bridge{};srTonemapResource.Reset();targets.clear();tonemapTargets.clear();finalTargets.clear();reshade::unregister_addon(addon,reshade_module);
+ HeatShadow::instance().shutdown();HeatFinal::instance()=HeatFinal::Bridge{};srTonemapResource.Reset();targets.clear();tonemapTargets.clear();finalTargets.clear();aoTargets.clear();postFX=HeatPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
