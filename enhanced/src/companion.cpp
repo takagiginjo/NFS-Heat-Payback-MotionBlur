@@ -22,7 +22,7 @@ using namespace reshade::api;
 using Event=reshade::addon_event;
 namespace {
 constexpr char section[]="NFSHeatDLAA";
-constexpr char taaHash[]="7c20edc92b263b0c3125bde2dfb5cd3a99f20f12ac5d86778cf28c2eecf59909";
+constexpr char taaHash[]="7fe6a999adba33b288fee8a16285266d4b08fc8963ac026430afb418c9c3d837";
 std::mutex lock;
 std::unordered_set<uint64_t> targets;
 std::atomic<bool> enabled{false},fault{false},emergency{false},exactJitter{false};
@@ -52,7 +52,7 @@ void InitPipeline(device* dev,pipeline_layout,uint32_t n,const pipeline_subobjec
  for(uint32_t i=0;i<n;i++){
   if(objs[i].type!=pipeline_subobject_type::compute_shader||objs[i].count!=1||!objs[i].data)continue;
   const auto& sd=*static_cast<const shader_desc*>(objs[i].data);
-  if(sha256(sd.code,sd.code_size)==taaHash){std::scoped_lock guard(lock);targets.insert(p.handle);log("[HeatDLAA] Exact driving TAA shader identified.");}
+  if(sd.code_size==11556 && sha256(sd.code,sd.code_size)==taaHash){std::scoped_lock guard(lock);targets.insert(p.handle);log("[HeatDLAA] Captured driving TAA CS_12B6F754 identified.");}
  }
 }
 void DestroyPipeline(device*,pipeline p){std::scoped_lock guard(lock);targets.erase(p.handle);}
@@ -68,6 +68,8 @@ bool Dispatch(command_list* cmd,uint32_t x,uint32_t y,uint32_t z){
  DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
  if(pid==GetCurrentProcessId()&&(GetAsyncKeyState(VK_F9)&0x8000)){emergency=true;log("[HeatDLAA] F9 emergency off until restart.");return false;}
  if(!enabled.load()){lastEnabled=false;return false;}
+ // Captured shader has 8x8 threads. Only evaluate a full-size dispatch.
+ { Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> v;c->CSGetShaderResources(3,1,&v);if(!v)return false;Microsoft::WRL::ComPtr<ID3D11Resource> r;v->GetResource(&r);Microsoft::WRL::ComPtr<ID3D11Texture2D> t;if(FAILED(r.As(&t)))return false;D3D11_TEXTURE2D_DESC d{};t->GetDesc(&d);if(x!=(d.Width+7)/8||y!=(d.Height+7)/8)return false; }
  auto& backend=HeatShadow::instance();
  if(!lastEnabled||now-lastTarget>250){backend.forceHistoryReset=true;backend.haveK=false;backend.passIndex=0;}
  lastTarget=now;lastEnabled=true;backend.forceStall=exactJitter.load();
