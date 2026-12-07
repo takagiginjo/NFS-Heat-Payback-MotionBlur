@@ -36,7 +36,16 @@ constexpr char tmHash[]="6a05f85f0a95fc9d66f82bba02e121376342da4f8d6a3e60c8cde42
 constexpr char finalHash[]="154d83ae0a470897c15fb631fe4773951174cb00b37c96f9fe2fcf088f81c86b";
 constexpr char finalNativeHash[]="05be27d52d01a67d99d09872100014921b9f050a25831440545150cad953d1b3";
 int selectedMode=0,activeMode=0;
-std::atomic<unsigned> srTaa{0},srTonemap{0},srFinal{0};
+std::atomic<unsigned> srTaa{0},srTonemap{0},srFinal{0},srSkippedScale{0};
+std::atomic<uint64_t> screenDims{0},lastInputDims{0};
+uint64_t srOutputDims=0;
+unsigned srTraceTonemap=0,srTraceFinal=0;
+uint64_t dims(UINT w,UINT h){return (uint64_t(w)<<32)|h;}
+std::string dimsText(uint64_t d){return std::to_string(d>>32)+"x"+std::to_string(uint32_t(d));}
+bool qualityScale(UINT w,UINT h,uint64_t out){
+ UINT ow=UINT(out>>32),oh=UINT(out);
+ return ow>w&&oh>h&&std::abs(float(w)/ow-2.0f/3.0f)<=.025f&&std::abs(float(h)/oh-2.0f/3.0f)<=.025f;
+}
 bool srChainSeen=false; unsigned srArmedMisses=0; ULONGLONG srCapturedAt=0;
 Microsoft::WRL::ComPtr<ID3D11Resource> srTonemapResource;
 std::atomic<bool> enabled{false},fault{false},emergency{false},exactJitter{false};
@@ -47,6 +56,15 @@ ULONGLONG lastTarget=0;
 bool lastEnabled=false;
 void log(const std::string& s){reshade::log::message(reshade::log::level::info,s.c_str());}
 struct Guard{Guard(){inside=true;}~Guard(){inside=false;}};
+void InitSwapchain(swapchain* sc,bool){
+ if(sc->get_device()->get_api()!=device_api::d3d11||!sc->get_hwnd()||!sc->get_back_buffer_count())return;
+ auto desc=sc->get_device()->get_resource_desc(sc->get_back_buffer(0));
+ auto d=dims(desc.texture.width,desc.texture.height);
+ if(d&&screenDims.exchange(d)!=d)log("[HeatSR] Output swapchain "+dimsText(d));
+}
+void DestroySwapchain(swapchain* sc,bool){
+ if(sc->get_device()->get_api()==device_api::d3d11&&sc->get_hwnd())screenDims=0;
+}
 std::string sha256(const void* data,size_t size){
  if(!data||size>0xffffffffull)return {};
  BCRYPT_ALG_HANDLE a=nullptr;BCRYPT_HASH_HANDLE h=nullptr;UCHAR result[32]{};std::string out;
@@ -106,7 +124,16 @@ bool Dispatch(command_list* cmd,uint32_t x,uint32_t y,uint32_t z){
  if(pid==GetCurrentProcessId()&&(GetAsyncKeyState(VK_F9)&0x8000)){emergency=true;log("[HeatDLAA] F9 emergency off until restart.");return stockTAA();}
  if(!enabled.load()){lastEnabled=false;if(activeMode==1){HeatFinal::instance().pending=false;srChainSeen=false;srTonemapResource.Reset();}return stockTAA();}
  // Captured shader has 8x8 threads. Only evaluate a full-size dispatch.
- { Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> v;c->CSGetShaderResources(3,1,&v);if(!v)return false;Microsoft::WRL::ComPtr<ID3D11Resource> r;v->GetResource(&r);Microsoft::WRL::ComPtr<ID3D11Texture2D> t;if(FAILED(r.As(&t)))return false;D3D11_TEXTURE2D_DESC d{};t->GetDesc(&d);if(x!=(d.Width+7)/8||y!=(d.Height+7)/8)return false; }
+ D3D11_TEXTURE2D_DESC inputDesc{};
+ { Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> v;c->CSGetShaderResources(3,1,&v);if(!v)return stockTAA();Microsoft::WRL::ComPtr<ID3D11Resource> r;v->GetResource(&r);Microsoft::WRL::ComPtr<ID3D11Texture2D> t;if(FAILED(r.As(&t)))return stockTAA();t->GetDesc(&inputDesc);if(x!=(inputDesc.Width+7)/8||y!=(inputDesc.Height+7)/8)return stockTAA(); }
+ if(activeMode==1){
+  auto in=dims(inputDesc.Width,inputDesc.Height);
+  auto out=screenDims.load();
+  if(lastInputDims.exchange(in)!=in)log("[HeatSR] TAA input "+dimsText(in)+" / swapchain "+dimsText(out));
+  if(!qualityScale(inputDesc.Width,inputDesc.Height,out)){
+   ++srSkippedScale;return stockTAA();
+  }
+ }
  auto& backend=HeatShadow::instance();
  if(!lastEnabled||now-lastTarget>250){backend.forceHistoryReset=true;backend.haveK=false;backend.passIndex=0;}
  lastTarget=now;lastEnabled=true;backend.forceStall=exactJitter.load();
@@ -114,11 +141,22 @@ bool Dispatch(command_list* cmd,uint32_t x,uint32_t y,uint32_t z){
  if(activeMode==1){
   auto& sr=HeatFinal::instance();
   try{
-   if(sr.pending&&srChainSeen&&++srArmedMisses>2)throw std::runtime_error("final compositor missing on successive TAA passes");
+   auto out=screenDims.load();
+   Microsoft::WRL::ComPtr<ID3D11Device> dev;c->GetDevice(&dev);
+   if(sr.device&&(sr.width!=inputDesc.Width||sr.height!=inputDesc.Height||srOutputDims!=out||sr.device.Get()!=dev.Get())){
+    log("[HeatSR] Rebuilding resources for "+dimsText(dims(inputDesc.Width,inputDesc.Height))+" -> "+dimsText(out));
+    backend.shutdown();backend=HeatShadow::Backend{};
+    sr=HeatFinal::Bridge{};srChainSeen=false;srArmedMisses=0;
+   }
+   srOutputDims=out;
+   if(sr.pending&&srChainSeen&&++srArmedMisses>2){
+    log("[HeatSR] Compositor chain lost; returning to observation.");
+    srChainSeen=false;srArmedMisses=0;backend.forceHistoryReset=true;backend.haveK=false;backend.passIndex=0;
+   }
    sr.pending=false;srTonemapResource.Reset();
    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> c1;HeatShadow::check(c->QueryInterface(IID_PPV_ARGS(&c1)),"SR context1");
    sr.capture(c1.Get());srCapturedAt=now;++srTaa;
-   if(srTaa==1)log("[HeatSR] TAA inputs captured "+std::to_string(sr.width)+"x"+std::to_string(sr.height)+"; observing native output chain.");
+   if(sr.captures==1)log("[HeatSR] Quality inputs captured "+std::to_string(sr.width)+"x"+std::to_string(sr.height)+"; observing native output chain.");
    if(!srChainSeen)return stockTAA();
    c->Dispatch(x,y,z);issued=true;sr.rawAfterTaa(c1.Get());
   }catch(const std::exception& e){fault=true;sr.pending=false;log(std::string("[HeatSR] FAIL: ")+e.what());}
@@ -140,6 +178,7 @@ template<class Draw> bool FinalDraw(command_list* cmd,uint32_t count,uint32_t in
  if(inside||activeMode!=1||!enabled||fault||emergency||count<3||count>6||instances!=1||cmd->get_device()->get_api()!=device_api::d3d11)return false;
  auto& sr=HeatFinal::instance();
  if(!sr.pending||GetTickCount64()-srCapturedAt>2000)return false;
+ if(screenDims.load()!=srOutputDims){sr.pending=false;srChainSeen=false;return false;}
  auto* c=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
  if(!c||c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
  Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;c->PSGetShader(&ps,nullptr,nullptr);
@@ -153,16 +192,19 @@ template<class Draw> bool FinalDraw(command_list* cmd,uint32_t count,uint32_t in
    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rt;c->OMGetRenderTargets(1,&rt,nullptr);
    if(!rt)return false;
    auto td=HeatFinal::Bridge::describe(rt.Get());
+   if(srTraceTonemap++<12)log("[HeatSR] Tonemap target "+dimsText(dims(td.Width,td.Height))+" fmt="+std::to_string(td.Format));
    if(td.Width!=sr.width||td.Height!=sr.height||(td.Format!=DXGI_FORMAT_R10G10B10A2_TYPELESS&&td.Format!=DXGI_FORMAT_R10G10B10A2_UNORM))return false;
    srTonemapResource.Reset();rt->GetResource(&srTonemapResource);++srTonemap;
    return false;
   }
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> in;c->PSGetShaderResources(0,1,&in);
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rt;c->OMGetRenderTargets(1,&rt,nullptr);
-  if(!in||!rt||!srTonemapResource)return false;
+  if(!in||!rt)return false;
   Microsoft::WRL::ComPtr<ID3D11Resource> input;in->GetResource(&input);
-  if(input.Get()!=srTonemapResource.Get())return false;
   auto id=HeatFinal::Bridge::describe(in.Get()),od=HeatFinal::Bridge::describe(rt.Get());
+  bool linked=srTonemapResource&&input.Get()==srTonemapResource.Get();
+  if(srTraceFinal++<20)log("[HeatSR] Final candidate "+dimsText(dims(id.Width,id.Height))+" -> "+dimsText(dims(od.Width,od.Height))+" tonemapMatch="+std::to_string(linked)+" fmt="+std::to_string(id.Format));
+  if(!linked||dims(od.Width,od.Height)!=srOutputDims)return false;
   if(id.Width!=sr.width||id.Height!=sr.height||od.Width<=sr.width||od.Height<=sr.height)return false;
   if(std::abs(float(sr.width)/od.Width-2.0f/3.0f)>.025f||std::abs(float(sr.height)/od.Height-2.0f/3.0f)>.025f)return false;
   ++srFinal;srArmedMisses=0;
@@ -203,7 +245,11 @@ void Overlay(effect_runtime*){
  bool v=enabled.load();if(ImGui::Checkbox("Enable reconstruction (live)",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  bool j=exactJitter.load();if(ImGui::Checkbox("Exact jitter readback (diagnostic, slower)",&j)){exactJitter=j;reshade::set_config_value(nullptr,section,"ExactJitter",j);}
  ImGui::Text("TAA matches: %u | Evaluated: %u | Replaced: %u",matches.load(),evaluated.load(),replaced.load());
- if(activeMode==1)ImGui::Text("SR TAA: %u | Tonemap: %u | Final: %u",srTaa.load(),srTonemap.load(),srFinal.load());
+ if(activeMode==1){
+  ImGui::Text("SR TAA: %u | Tonemap: %u | Final: %u",srTaa.load(),srTonemap.load(),srFinal.load());
+  ImGui::Text("Input %s / Output %s",dimsText(lastInputDims.load()).c_str(),dimsText(screenDims.load()).c_str());
+  ImGui::Text("Skipped scale: %u",srSkippedScale.load());
+ }
  ImGui::TextUnformatted(emergency?"Emergency disabled (restart)":fault?"Reconstruction error: stock next frame (see ReShade.log)":activeMode==1?"TAA and approximately 67% scale. Set resolution before launch.":"TAA and 100% scale required.");
  ImGui::TextUnformatted("F9 emergency off (reconstruction only). No Neural Rendering.");
  ImGui::Separator();
@@ -230,10 +276,12 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  int p=0;reshade::get_config_value(nullptr,section,"FilmGrain",p);grain=std::clamp(p,0,100);p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);p=100;reshade::get_config_value(nullptr,section,"AOIntensity",p);ao=std::clamp(p,0,200);p=100;reshade::get_config_value(nullptr,section,"AORadius",p);aoRadius=std::clamp(p,50,150);
  reshade::register_event<Event::init_pipeline>(InitPipeline);reshade::register_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::register_event<Event::dispatch>(Dispatch);reshade::register_event<Event::destroy_device>(DestroyDevice);
+ if(activeMode==1){reshade::register_event<Event::init_swapchain>(InitSwapchain);reshade::register_event<Event::destroy_swapchain>(DestroySwapchain);}
  reshade::register_event<Event::draw>(DrawEvent);reshade::register_event<Event::draw_indexed>(DrawIndexedEvent);
  reshade::register_overlay("NFS Heat DLAA Companion",Overlay);log("[HeatDLAA] Companion initialized; waiting for verified TAA pass.");return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){
+ if(activeMode==1){reshade::unregister_event<Event::init_swapchain>(InitSwapchain);reshade::unregister_event<Event::destroy_swapchain>(DestroySwapchain);}
  reshade::unregister_event<Event::draw>(DrawEvent);reshade::unregister_event<Event::draw_indexed>(DrawIndexedEvent);
  reshade::unregister_overlay("NFS Heat DLAA Companion",Overlay);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);reshade::unregister_event<Event::destroy_device>(DestroyDevice);
