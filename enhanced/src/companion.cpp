@@ -29,7 +29,7 @@ std::mutex lock;
 std::unordered_set<uint64_t> targets,tonemapTargets,finalTargets,aoTargets;
 constexpr char aoHash[]="46f64066a459c7f8791ef1b3fa6b7adf5dc536e95e8608e3e349c66935566f03";
 HeatPostFX::Patch postFX;
-std::atomic<int> grain{0},sharp{0},ao{100};
+std::atomic<int> grain{0},sharp{0},ao{100},aoRadius{100};
 std::atomic<unsigned> grainDraws{0},sharpDraws{0},aoDraws{0},postSkips{0};
 std::atomic<bool> postFault{false};
 constexpr char tmHash[]="6a05f85f0a95fc9d66f82bba02e121376342da4f8d6a3e60c8cde4236fadb394";
@@ -78,9 +78,10 @@ void InitPipeline(device* dev,pipeline_layout,uint32_t n,const pipeline_subobjec
 }
 void DestroyPipeline(device*,pipeline p){std::scoped_lock guard(lock);targets.erase(p.handle);tonemapTargets.erase(p.handle);finalTargets.erase(p.handle);aoTargets.erase(p.handle);}
 template<class Issue> bool PostOverride(ID3D11DeviceContext* c,HeatPostFX::Kind kind,int percent,std::atomic<unsigned>& counter,Issue issue){
- if(postFault||percent==100)return false;
+ int radius=kind==HeatPostFX::Kind::AO?aoRadius.load():100;
+ if(postFault||(percent==100&&radius==100))return false;
  try{
-  bool changed=postFX.apply(c,kind,percent,issue);
+  bool changed=postFX.apply(c,kind,percent,issue,radius);
   if(changed){if(++counter==1)log("[HeatPostFX] Native override applied, kind="+std::to_string(static_cast<unsigned>(kind)));}
   else if(++postSkips==1)log("[HeatPostFX] Override skipped: unsupported constant window or GPU resource creation.");
   return changed;
@@ -210,6 +211,7 @@ void Overlay(effect_runtime*){
  auto slider=[&](const char* label,const char* key,std::atomic<int>& setting,int max){int n=setting.load();if(ImGui::SliderInt(label,&n,0,max,"%d%%")){setting=n;reshade::set_config_value(nullptr,section,key,n);}};
  slider("Film grain","FilmGrain",grain,100);slider("Stock TAA sharpening","StockSharpening",sharp,200);
  slider("Native AO intensity (experimental)","AOIntensity",ao,200);
+ int radius=aoRadius.load();if(ImGui::SliderInt("Native AO sample radius (experimental)",&radius,50,150,"%d%%")){aoRadius=radius;reshade::set_config_value(nullptr,section,"AORadius",radius);}
  ImGui::Text("Patched draws: grain %u | sharpening %u | AO %u",grainDraws.load(),sharpDraws.load(),aoDraws.load());
  ImGui::Text("Skipped overrides: %u",postSkips.load());
  if(postFault)ImGui::TextUnformatted("PostFX suspended after exception; restart.");
@@ -225,7 +227,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  try{auto path=std::filesystem::path(exe).parent_path()/L"HeatNGX";std::filesystem::create_directories(path);dataDir=path.wstring();}
  catch(...){reshade::unregister_addon(addon,reshade_module);return false;}
  bool v=false,j=false;reshade::get_config_value(nullptr,section,"Enabled",v);reshade::get_config_value(nullptr,section,"ExactJitter",j);enabled=v;exactJitter=j;reshade::get_config_value(nullptr,section,"Mode",selectedMode);activeMode=selectedMode=std::clamp(selectedMode,0,1);
- int p=0;reshade::get_config_value(nullptr,section,"FilmGrain",p);grain=std::clamp(p,0,100);p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);p=100;reshade::get_config_value(nullptr,section,"AOIntensity",p);ao=std::clamp(p,0,200);
+ int p=0;reshade::get_config_value(nullptr,section,"FilmGrain",p);grain=std::clamp(p,0,100);p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);p=100;reshade::get_config_value(nullptr,section,"AOIntensity",p);ao=std::clamp(p,0,200);p=100;reshade::get_config_value(nullptr,section,"AORadius",p);aoRadius=std::clamp(p,50,150);
  reshade::register_event<Event::init_pipeline>(InitPipeline);reshade::register_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::register_event<Event::dispatch>(Dispatch);reshade::register_event<Event::destroy_device>(DestroyDevice);
  reshade::register_event<Event::draw>(DrawEvent);reshade::register_event<Event::draw_indexed>(DrawIndexedEvent);
