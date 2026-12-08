@@ -1,0 +1,36 @@
+name: Build Payback Render Probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [payback-enhanced-alpha]
+    paths:
+      - 'payback/**'
+      - '.github/workflows/payback-render-probe.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch ReShade SDK
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.8.0 --recurse-submodules --shallow-submodules https://github.com/crosire/reshade.git "$env:RUNNER_TEMP/reshade"
+          if ($LASTEXITCODE) { throw 'ReShade clone failed' }
+      - name: Compile read-only Payback probe
+        shell: pwsh
+        run: |
+          $sdk="$env:RUNNER_TEMP/reshade"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" payback/src/render_probe.cpp d3d11.lib d3dcompiler.lib user32.lib dxguid.lib /link /OUT:dist/NFSPaybackRenderProbe.addon64
+          if ($LASTEXITCODE) { throw 'Probe compilation failed' }
+          @('Read-only diagnostic. Requires ReShade 6.8 full add-on support.', 'Copy only NFSPaybackRenderProbe.addon64 alongside NeedForSpeedPayback.exe.', 'Keep TAA/TXAA and 100% resolution scale; disable other graphics add-ons during baseline.', 'Capture in daylight, night, and garage via the ReShade overlay. ZIP PaybackRenderTrace and ReShade.log.', 'Remove probe for normal gameplay. No game shader or asset is modified.') | Set-Content dist/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NFSPayback-RenderProbe-v0.1
+          path: dist/
+          if-no-files-found: error
