@@ -26,11 +26,15 @@ jobs:
         run: |
           $sdk="$env:RUNNER_TEMP/reshade"
           New-Item -ItemType Directory -Force dist | Out-Null
+          $fxc=Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'FXC not found' }
+          & $fxc.FullName /nologo /T ps_5_0 /E main /O3 /Fh payback/src/payback_blur.inc /Vn kPaybackBlur shaders/motionblur.hlsl
+          if ($LASTEXITCODE) { throw 'Payback vector blur shader compilation failed' }
           & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" payback/src/enhanced_sdr.cpp d3d11.lib d3dcompiler.lib user32.lib dxguid.lib bcrypt.lib /link /OUT:dist/NFSPaybackEnhancedSDR.addon64
           if ($LASTEXITCODE) { throw 'Payback Enhanced compilation failed' }
           Copy-Item payback/README.md dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSPayback-Enhanced-SDR-alpha-0.1
+          name: NFSPayback-Enhanced-SDR-alpha-0.2
           path: dist/
           if-no-files-found: error
