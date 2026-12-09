@@ -1,7 +1,7 @@
 // Read-only native post-processing probe. No shader or buffer modifications.
 #include <windows.h>
 #include <bcrypt.h>
-#include "../../enhanced/src/HeatPostFX.h"
+#include "PaybackPostFX.h"
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -28,17 +28,17 @@ std::mutex lock;
 std::unordered_map<uint64_t,Shader> shaders;
 std::unordered_set<uint64_t> seen;
 size_t bytesStored=0;
-// Reuse only the exact Heat shader identities verified against the user's
-// original capture. No RenoDX shader, swapchain or resource-format hooks.
+// Exact Payback shader identities from the user's native capture.
+// No RenoDX shader, swapchain or resource-format hooks.
 constexpr char section[]="NFSPaybackEnhanced";
-constexpr char grainHash[]="6a05f85f0a95fc9d66f82bba02e121376342da4f8d6a3e60c8cde4236fadb394";
-constexpr char sharpHash[]="7fe6a999adba33b288fee8a16285266d4b08fc8963ac026430afb418c9c3d837";
-constexpr char aoHash[]="46f64066a459c7f8791ef1b3fa6b7adf5dc536e95e8608e3e349c66935566f03";
-std::unordered_map<uint64_t,HeatPostFX::Kind> nativeTargets;
+constexpr char grainHash[]="0ac41613801fc566f571a9b6c82d74ed8b456cdcb08be400a3ff0469a5cf9f4a";
+constexpr char sharpHash[]="432f4b81d55d5a838af30e33e2db7ff7a7499fc0fd554660fec1d1a026a8e2ac";
+constexpr char aoHash[]="ce32656a3c03bb99ddeff036880e32f1ffc0b6ac54f920b45c8f3cec741aa416";
+std::unordered_map<uint64_t,PaybackPostFX::Kind> nativeTargets;
 std::atomic<bool> enabled{false},fault{false};
-std::atomic<int> grain{0},sharp{0},ao{100},radius{100};
+std::atomic<int> grain{0},sharp{0},ao{100},bloom{100};
 std::atomic<unsigned> matches[3]{},applied[3]{},skipped{0};
-HeatPostFX::Patch postFX;
+PaybackPostFX::Patch postFX;
 std::string sha256(const void* data,size_t size){
  if(!data||size>0xffffffffull)return {};
  BCRYPT_ALG_HANDLE a=nullptr;BCRYPT_HASH_HANDLE h=nullptr;UCHAR result[32]{};
@@ -72,10 +72,10 @@ void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject*
   const auto& s=*static_cast<const shader_desc*>(objs[i].data);
   if(!s.code||!s.code_size||s.code_size>1024*1024||bytesStored+s.code_size>budget)continue;
   if(shaders.count(p.handle))continue;
-  if((!cs&&s.code_size==3640)||(cs&&(s.code_size==11556||s.code_size==15092))){
+  if((!cs&&s.code_size==1704)||(cs&&(s.code_size==11604||s.code_size==13428))){
    auto hash=sha256(s.code,s.code_size);
    int k=hash==grainHash?0:hash==sharpHash?1:hash==aoHash?2:-1;
-   if(k>=0){nativeTargets.emplace(p.handle,static_cast<HeatPostFX::Kind>(k));log("[PaybackSDR] Exact shared shader detected, kind="+std::to_string(k));}
+   if(k>=0){nativeTargets.emplace(p.handle,static_cast<PaybackPostFX::Kind>(k));log("[PaybackSDR] Exact Payback shader detected, kind="+std::to_string(k));}
   }
   Shader sh;auto b=static_cast<const unsigned char*>(s.code);sh.bytes.assign(b,b+s.code_size);sh.crc=crc32(b,s.code_size);sh.cs=cs;
   bytesStored+=sh.bytes.size();shaders.emplace(p.handle,std::move(sh));
@@ -151,13 +151,13 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue){
  uint64_t h=0;
  if(cs){ComPtr<ID3D11ComputeShader> sh;c->CSGetShader(&sh,nullptr,nullptr);h=reinterpret_cast<uint64_t>(sh.Get());}
  else{ComPtr<ID3D11PixelShader> sh;c->PSGetShader(&sh,nullptr,nullptr);h=reinterpret_cast<uint64_t>(sh.Get());}
- HeatPostFX::Kind kind;
+ PaybackPostFX::Kind kind;
  {std::scoped_lock g(lock);auto i=nativeTargets.find(h);if(i==nativeTargets.end())return false;kind=i->second;}
  unsigned k=static_cast<unsigned>(kind);if((k==0)==cs)return false;
  ++matches[k];
  if(!enabled||fault)return false;
- int p=k==0?grain.load():k==1?sharp.load():ao.load(),r=k==2?radius.load():100;
- if(p==100&&r==100)return false;
+ int p=k==0?grain.load():k==1?sharp.load():ao.load(),b=k==0?bloom.load():100;
+ if(p==100&&b==100)return false;
  Guard guard;
  try{
   // For the original shared tonemap, only allow the captured 10-bit SDR output
@@ -172,7 +172,7 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue){
    D3D11_SHADER_RESOURCE_VIEW_DESC ld{};lut->GetDesc(&ld);
    if(ld.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE3D){++skipped;return false;}
   }
-  bool ok=postFX.apply(c,kind,p,[&]{issue(c);},r);
+  bool ok=postFX.apply(c,kind,p,[&]{issue(c);},100,b);
   if(ok){if(++applied[k]==1)log("[PaybackSDR] Native override applied, kind="+std::to_string(k));}
   else ++skipped;
   return ok;
@@ -196,11 +196,11 @@ bool Dispatch(command_list* c,uint32_t x,uint32_t y,uint32_t z){
  return Override(c,true,[&](ID3D11DeviceContext* ctx){ctx->Dispatch(x,y,z);});
 }
 void DestroyDevice(device* d){
- if(d->get_api()==device_api::d3d11&&postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=HeatPostFX::Patch{};
+ if(d->get_api()==device_api::d3d11&&postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=PaybackPostFX::Patch{};
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
- ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.1");
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.2");
  ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
  bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
@@ -211,14 +211,14 @@ void Overlay(effect_runtime*){
  slider("Film grain","FilmGrain",grain,0,100,0);
  slider("Post-TAA sharpening","StockSharpening",sharp,0,200,1);
  slider("AO intensity (experimental)","AOIntensity",ao,0,200,2);
- slider("AO sample radius (experimental)","AORadius",radius,50,150,2);
+ slider("Bloom intensity","BloomIntensity",bloom,0,300,0);
  ImGui::Text("Matched draws: grain %u | TAA %u | AO %u",matches[0].load(),matches[1].load(),matches[2].load());
  ImGui::Text("Patched draws: grain %u | TAA %u | AO %u",applied[0].load(),applied[1].load(),applied[2].load());
  ImGui::Text("Skipped overrides: %u",skipped.load());
  if(fault)ImGui::TextUnformatted("Native override error: restart, see ReShade.log.");
  ImGui::TextUnformatted("Unmatched shaders stay stock; controls remain disabled.");
  ImGui::Separator();
- ImGui::TextUnformatted("Bloom / Rockport / VMB / DLAA / FOV: mapping pending.");
+ ImGui::TextUnformatted("Clarity / Rockport / VMB / DLAA / FOV: mapping pending.");
  ImGui::Separator();
  ImGui::TextUnformatted("Integrated read-only rendering capture");
  ImGui::Text("Stored shader bytes: %zu | Captured passes: %u / 160",bytesStored,captures);
@@ -243,7 +243,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  int p=0;reshade::get_config_value(nullptr,section,"FilmGrain",p);grain=std::clamp(p,0,100);
  p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);
  p=100;reshade::get_config_value(nullptr,section,"AOIntensity",p);ao=std::clamp(p,0,200);
- p=100;reshade::get_config_value(nullptr,section,"AORadius",p);radius=std::clamp(p,50,150);
+ p=100;reshade::get_config_value(nullptr,section,"BloomIntensity",p);bloom=std::clamp(p,0,300);
  reshade::register_event<Event::destroy_device>(DestroyDevice);
  reshade::register_event<Event::init_pipeline>(InitPipeline);reshade::register_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::register_event<Event::draw>(Draw);reshade::register_event<Event::draw_indexed>(DrawIndexed);reshade::register_event<Event::dispatch>(Dispatch);
@@ -254,5 +254,5 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
  reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::unregister_event<Event::destroy_device>(DestroyDevice);
- shaders.clear();seen.clear();nativeTargets.clear();postFX=HeatPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
+ shaders.clear();seen.clear();nativeTargets.clear();postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
