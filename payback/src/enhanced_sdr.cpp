@@ -81,6 +81,15 @@ constexpr size_t budget=128ull*1024*1024;
 std::filesystem::path root,folder;
 ULONGLONG begin=0,end=0;
 unsigned captures=0,serial=0;
+std::atomic<ULONGLONG> cameraStart{0},cameraEnd{0};
+std::atomic<unsigned> cameraSamples{0};
+ULONGLONG cameraLast=0;
+std::filesystem::path cameraPath;
+ComPtr<ID3D11Buffer> cameraReadback;
+ComPtr<ID3D11Device> cameraDevice;
+std::atomic<float> cameraFov{0};
+std::atomic<int> cameraTag{0};
+
 thread_local bool inside=false;
 struct Guard{Guard(){inside=true;}~Guard(){inside=false;}};
 uint32_t crc32(const void* data,size_t n){uint32_t c=~0u;auto p=static_cast<const unsigned char*>(data);for(size_t i=0;i<n;i++){c^=p[i];for(int j=0;j<8;j++)c=(c>>1)^(0xEDB88320u&(0u-(c&1u)));}return ~c;}
@@ -168,6 +177,46 @@ void capture(command_list* cmd,bool cs,uint32_t a,uint32_t b,uint32_t z){
   ++captures;
  }catch(...){end=0;reshade::log::message(reshade::log::level::warning,"[PaybackProbe] Capture stopped on exception.");}
 }
+// Read-only camera telemetry. Never modify projection or game memory.
+void CameraProbe(ID3D11DeviceContext* ctx,UINT x,UINT y){
+ auto now=GetTickCount64();auto start=cameraStart.load();
+ if(!start||now<start||now>cameraEnd.load()||now-cameraLast<200)return;
+ cameraLast=now;
+ std::scoped_lock g(lock);
+ if(cameraSamples.load()>=80)return;
+ try{
+  ComPtr<ID3D11DeviceContext1> c;if(FAILED(ctx->QueryInterface(IID_PPV_ARGS(&c))))return;
+  ComPtr<ID3D11ShaderResourceView> srv;c->CSGetShaderResources(3,1,&srv);if(!srv)return;
+  ComPtr<ID3D11Resource> res;srv->GetResource(&res);ComPtr<ID3D11Texture2D> tex;if(FAILED(res.As(&tex)))return;
+  D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
+  if(x!=(td.Width+7)/8||y!=(td.Height+7)/8)return;
+  ComPtr<ID3D11Buffer> cb;UINT first=0,count=0;c->CSGetConstantBuffers1(0,1,&cb,&first,&count);
+  if(!cb||(count&&count<23))return;
+  D3D11_BUFFER_DESC bd{};cb->GetDesc(&bd);constexpr UINT bytes=368;
+  if(uint64_t(first)*16+bytes>bd.ByteWidth)return;
+  ComPtr<ID3D11Device> dev;c->GetDevice(&dev);
+  if(!cameraReadback||cameraDevice.Get()!=dev.Get()){
+   cameraReadback.Reset();cameraDevice=dev;
+   D3D11_BUFFER_DESC rd{};rd.ByteWidth=bytes;rd.Usage=D3D11_USAGE_STAGING;rd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+   if(FAILED(dev->CreateBuffer(&rd,nullptr,&cameraReadback)))return;
+  }
+  Guard guard;
+  D3D11_BOX box{};box.left=first*16;box.right=box.left+bytes;box.bottom=box.back=1;
+  c->CopySubresourceRegion(cameraReadback.Get(),0,0,0,0,cb.Get(),0,&box);
+  D3D11_MAPPED_SUBRESOURCE m{};if(FAILED(c->Map(cameraReadback.Get(),0,D3D11_MAP_READ,0,&m)))return;
+  float v[128]{};memcpy(v,m.pData,bytes);c->Unmap(cameraReadback.Get(),0);
+  UINT w=0,h=0;memcpy(&w,v,4);memcpy(&h,v+1,4);if(w!=td.Width||h!=td.Height)return;
+  auto p=HeatProjection::decode(v,w,h);
+  float vfov=p.verticalFov*57.2957795f;
+  float hfov=2.f*std::atan(std::tan(p.verticalFov*.5f)*float(w)/float(h))*57.2957795f;
+  if(!std::isfinite(vfov)||vfov<5.f||vfov>175.f)return;
+  cameraFov=vfov;
+  std::ofstream f(cameraPath,std::ios::app);
+  f<<now-start<<','<<cameraTag.load()<<','<<w<<','<<h<<','<<vfov<<','<<hfov<<','<<p.jitterX<<','<<p.jitterY<<','<<first<<','<<count;
+  for(unsigned i=44;i<76;i++)f<<','<<v[i];f<<'\n';
+  if(f)++cameraSamples;
+ }catch(...){/* invalid transitional projection: skip, never modify game state */}
+}
 template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32_t dispatchX=0,uint32_t dispatchY=0){
  if(inside||cmd->get_device()->get_api()!=device_api::d3d11)return false;
  auto* c=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
@@ -189,6 +238,7 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32
  }
  unsigned k=static_cast<unsigned>(kind);if((k==0)==cs)return false;
  ++matches[k];
+ if(k==1&&cs)CameraProbe(c,dispatchX,dispatchY);
  bool native=enabled&&!fault;
  bool grade=false; // Grade exclusively at final compositor to avoid double application.
  int p=native?(k==0?grain.load():k==1?sharp.load():ao.load()):100,b=native&&k==0?bloom.load():100;
@@ -297,12 +347,13 @@ void DestroyDevice(device* d){
  if(postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=PaybackPostFX::Patch{};
  if(blurState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))blurState=PaybackBlur::State{};
  if(nativeBlurState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))nativeBlurState=PaybackNativeBlur::State{};
+ if(cameraDevice.Get()==reinterpret_cast<ID3D11Device*>(d->get_native())){cameraReadback.Reset();cameraDevice.Reset();}
  if(rockportState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))rockportState=PaybackRockport::State{};
  auto& backend=PaybackDLAA::instance();if(backend.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native())){backend.shutdown();backend=PaybackDLAA::Backend{};dlaaWasEnabled=false;}
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
- ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.6");
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.7 (camera probe)");
  ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
  bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
@@ -366,7 +417,21 @@ void Overlay(effect_runtime*){
  ImGui::Text("Overlay FPS (approx.): %.1f",ImGui::GetIO().Framerate);
  ImGui::TextUnformatted("Use 100% render scale, TAA on. F9 emergency off. Opt-in each boot.");
  ImGui::TextUnformatted("Current-frame jitter readback may reduce FPS.");
- ImGui::TextUnformatted("Clarity / DLSS SR / FOV: mapping pending.");
+ ImGui::TextUnformatted("Clarity / DLSS SR: mapping pending.");
+ ImGui::Separator();
+ ImGui::TextUnformatted("Camera projection probe (read-only)");
+ int tag=cameraTag.load();if(ImGui::Combo("Camera being tested",&tag,"Dynamic chase\0Near chase\0Far chase\0Hood / bumper\0Other\0"))cameraTag=tag;
+ if(ImGui::Button("Capture camera FOV (12 sec, 2 sec delay)")){
+  try{
+   std::filesystem::create_directories(root);cameraPath=root/("CameraFOV-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(++serial)+".csv");
+   std::ofstream f(cameraPath);f<<"ms,camera_tag,width,height,vertical_deg,horizontal_deg,jitter_x,jitter_y,first16,count16";
+   for(unsigned i=44;i<76;i++)f<<",cb_"<<i;f<<"\n";f.close();
+   cameraSamples=0;cameraFov=0;auto now=GetTickCount64();cameraEnd=now+14000;cameraStart=now+2000;
+  }catch(...){cameraStart=0;cameraEnd=0;}
+ }
+ if(ImGui::Button("Stop camera capture"))cameraStart=0;
+ ImGui::Text("Samples %u | Last vertical FOV %.2f deg",cameraSamples.load(),cameraFov.load());
+ ImGui::TextUnformatted("CameraFOV-*.csv in PaybackRenderTrace. No camera override yet.");
  ImGui::Separator();
  ImGui::TextUnformatted("Integrated read-only rendering capture");
  ImGui::Text("Stored shader bytes: %zu | Captured passes: %u / 160",bytesStored,captures);
