@@ -55,7 +55,7 @@ std::atomic<int> rockport{100},contrast{112},saturation{88},vibrancy{92},tempera
 std::atomic<unsigned> rockportApplied{0},rockportSkipped{0};
 std::unordered_set<uint64_t> blurTargets,compositeTargets;
 std::atomic<bool> blurEnabled{false},blurFault{false};
-std::atomic<int> shutter{50},rejection{50},silhouette{0},trails{0};
+std::atomic<int> shutter{50},rejection{50},silhouette{0},trails{0},headlights{70};
 std::atomic<unsigned> blurMatches{0},blurApplied{0},blurSkipped{0};
 std::string sha256(const void* data,size_t size){
  if(!data||size>0xffffffffull)return {};
@@ -174,7 +174,7 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32
  bool isBlur=false;
  PaybackPostFX::Kind kind{};
  {std::scoped_lock g(lock);isBlur=!cs&&blurTargets.count(h)!=0;auto i=nativeTargets.find(h);if(!isBlur&&i==nativeTargets.end())return false;if(!isBlur)kind=i->second;}
- if(isBlur){++blurMatches;if(!blurEnabled||blurFault)return false;Guard guard;try{bool ok=blurState.apply(c,shutter.load(),rejection.load(),silhouette.load(),trails.load(),issue);if(ok){if(++blurApplied==1)log("[PaybackVMB] Vector blur applied.");}else ++blurSkipped;return ok;}catch(...){blurFault=true;log("[PaybackVMB] Disabled after exception.");return false;}}
+ if(isBlur){++blurMatches;if(!blurEnabled||blurFault)return false;Guard guard;try{bool ok=blurState.apply(c,shutter.load(),rejection.load(),silhouette.load(),trails.load(),headlights.load(),issue);if(ok){if(++blurApplied==1)log("[PaybackVMB] Vector blur applied.");}else ++blurSkipped;return ok;}catch(...){blurFault=true;log("[PaybackVMB] Disabled after exception.");return false;}}
  unsigned k=static_cast<unsigned>(kind);if((k==0)==cs)return false;
  ++matches[k];
  bool native=enabled&&!fault;
@@ -312,6 +312,7 @@ void Overlay(effect_runtime*){
  auto bs=[&](const char* label,const char* key,std::atomic<int>& value,int max){int p=value.load();ImGui::BeginDisabled(blurMatches.load()==0);if(ImGui::SliderInt(label,&p,0,max,"%d%%")){value=p;reshade::set_config_value(nullptr,section,key,p);}ImGui::EndDisabled();};
  bs("Shutter speed","Shutter",shutter,200);ImGui::TextUnformatted("Samples: 32");
  bs("Depth / motion rejection","Rejection",rejection,100);bs("Silhouette protection","Silhouette",silhouette,100);bs("Bright trail rejection","BrightTrails",trails,100);
+ bs("Headlight trail rejection","HeadlightTrails",headlights,100);
  ImGui::Text("VMB matched %u | applied %u | skipped %u",blurMatches.load(),blurApplied.load(),blurSkipped.load());
  if(blurFault)ImGui::TextUnformatted("VMB suspended after error; restart.");
  ImGui::Separator();
@@ -376,6 +377,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  p=50;reshade::get_config_value(nullptr,section,"Rejection",p);rejection=std::clamp(p,0,100);
  p=0;reshade::get_config_value(nullptr,section,"Silhouette",p);silhouette=std::clamp(p,0,100);
  p=0;reshade::get_config_value(nullptr,section,"BrightTrails",p);trails=std::clamp(p,0,100);
+ p=70;reshade::get_config_value(nullptr,section,"HeadlightTrails",p);headlights=std::clamp(p,0,100);
  bool rv=false;reshade::get_config_value(nullptr,section,"RockportEnabled",rv);rockportEnabled=rv;
  auto read=[&](const char* key,std::atomic<int>& v,int def,int lo,int hi){int n=def;reshade::get_config_value(nullptr,section,key,n);v=std::clamp(n,lo,hi);};
  read("RockportIntensity",rockport,100,0,200);read("Contrast",contrast,112,50,150);read("Saturation",saturation,88,0,200);read("Vibrancy",vibrancy,92,0,200);
