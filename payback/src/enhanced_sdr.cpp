@@ -21,6 +21,9 @@
 #include <cstring>
 #include <imgui.h>
 #include <include/reshade.hpp>
+#define PAYBACK_DLAA_DISPLAY
+#define PAYBACK_PUBLIC_BUILD
+#include "PaybackDLAA.h"
 using namespace reshade::api;
 using Event=reshade::addon_event;
 using Microsoft::WRL::ComPtr;
@@ -43,6 +46,10 @@ std::atomic<unsigned> matches[3]{},applied[3]{},skipped{0};
 PaybackPostFX::Patch postFX;
 PaybackBlur::State blurState;
 PaybackRockport::State rockportState;
+std::atomic<bool> dlaaEnabled{false},dlaaFault{false};
+std::atomic<unsigned> dlaaEvaluated{0},dlaaReplaced{0};
+bool dlaaWasEnabled=false;ULONGLONG dlaaLastPass=0;
+std::wstring ngxDataDir;
 std::atomic<bool> rockportEnabled{false},rockportFault{false};
 std::atomic<int> rockport{100},contrast{112},saturation{88},vibrancy{92},temperature{-10},shadowTint{18},highlightWarmth{8},crush{10},vignette{12};
 std::atomic<unsigned> rockportApplied{0},rockportSkipped{0};
@@ -156,7 +163,7 @@ void capture(command_list* cmd,bool cs,uint32_t a,uint32_t b,uint32_t z){
   ++captures;
  }catch(...){end=0;reshade::log::message(reshade::log::level::warning,"[PaybackProbe] Capture stopped on exception.");}
 }
-template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue){
+template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32_t dispatchX=0,uint32_t dispatchY=0){
  if(inside||cmd->get_device()->get_api()!=device_api::d3d11)return false;
  auto* c=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
  if(!c||c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
@@ -172,10 +179,42 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue){
  bool native=enabled&&!fault;
  bool grade=k==0&&rockportEnabled&&!rockportFault&&rockport.load()>0;
  int p=native?(k==0?grain.load():k==1?sharp.load():ao.load()):100,b=native&&k==0?bloom.load():100;
- if(p==100&&b==100&&!grade)return false;
+ bool dlaa=k==1&&cs&&dlaaEnabled&&!dlaaFault;
+ if(k==1&&!dlaa)dlaaWasEnabled=false;
+ if(p==100&&b==100&&!grade&&!dlaa)return false;
  Guard guard;
  bool issued=false;
  auto original=[&]{issue(c);issued=true;};
+ if(dlaa){
+  auto& backend=PaybackDLAA::instance();
+  try{
+   DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+   if(pid==GetCurrentProcessId()&&(GetAsyncKeyState(VK_F9)&0x8000))throw std::runtime_error("F9 emergency disable");
+   ComPtr<ID3D11ShaderResourceView> input;c->CSGetShaderResources(3,1,&input);
+   if(!input)throw std::runtime_error("missing scene color");
+   ComPtr<ID3D11Resource> res;input->GetResource(&res);
+   ComPtr<ID3D11Texture2D> tex;PaybackDLAA::check(res.As(&tex),"scene color texture");
+   D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
+   if(dispatchX!=(td.Width+7)/8||dispatchY!=(td.Height+7)/8)throw std::runtime_error("partial TAA dispatch");
+   ComPtr<ID3D11Device> dev;c->GetDevice(&dev);
+   if(backend.device&&(backend.device.Get()!=dev.Get()||backend.width!=td.Width||backend.height!=td.Height)){
+    backend.shutdown();backend=PaybackDLAA::Backend{};dlaaWasEnabled=false;
+   }
+   auto now=GetTickCount64();
+   if(!dlaaWasEnabled||now-dlaaLastPass>250)backend.forceHistoryReset=true;
+   dlaaLastPass=now;dlaaWasEnabled=true;
+   auto result=backend.run(c,ngxDataDir);++dlaaEvaluated;
+   if(!result.empty())log("[PaybackDLAA] "+result);
+   // Run original TAA to maintain u0/u3. If native sharpening removal
+   // is active, retain it for the first diagnostic frames and fallback.
+   if(p!=100&&postFX.apply(c,kind,p,original,100,100))++applied[k];
+   if(!issued)original();
+   if(backend.display(c)){if(++dlaaReplaced==1||dlaaReplaced.load()%600==0)log("[PaybackDLAA] DLAA display replaced: "+PaybackDLAA::lastDisplayDiag());}
+   return true;
+  }catch(const std::exception& e){dlaaFault=true;backend.failed=true;log(std::string("[PaybackDLAA] FAIL, native TAA fallback: ")+e.what());}
+  catch(...){dlaaFault=true;backend.failed=true;log("[PaybackDLAA] FAIL, native TAA fallback: unknown exception");}
+  if(issued)return true;
+ }
  try{
   // For the original shared tonemap, only allow the captured 10-bit SDR output
   // and the LUT-based path's texture bindings. Never change output formats.
@@ -220,17 +259,18 @@ bool DrawIndexed(command_list* c,uint32_t v,uint32_t n,uint32_t first,int32_t ba
 bool Dispatch(command_list* c,uint32_t x,uint32_t y,uint32_t z){
  if(inside||x<4||y<4||z!=1)return false;
  capture(c,true,x,y,z);
- return Override(c,true,[&](ID3D11DeviceContext* ctx){ctx->Dispatch(x,y,z);});
+ return Override(c,true,[&](ID3D11DeviceContext* ctx){ctx->Dispatch(x,y,z);},x,y);
 }
 void DestroyDevice(device* d){
  if(d->get_api()!=device_api::d3d11)return;
  if(postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=PaybackPostFX::Patch{};
  if(blurState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))blurState=PaybackBlur::State{};
  if(rockportState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))rockportState=PaybackRockport::State{};
+ auto& backend=PaybackDLAA::instance();if(backend.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native())){backend.shutdown();backend=PaybackDLAA::Backend{};dlaaWasEnabled=false;}
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
- ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.3");
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.4");
  ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
  bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
@@ -277,7 +317,14 @@ void Overlay(effect_runtime*){
  }
  ImGui::Text("Rockport applied %u | skipped %u",rockportApplied.load(),rockportSkipped.load());
  if(rockportFault)ImGui::TextUnformatted("Rockport suspended after error; restart.");
- ImGui::TextUnformatted("Clarity / DLAA / FOV: mapping pending.");
+ ImGui::Separator();
+ ImGui::TextUnformatted("NVIDIA DLAA (native resolution diagnostic)");
+ bool dv=dlaaEnabled.load();ImGui::BeginDisabled(dlaaFault.load());if(ImGui::Checkbox("Enable DLAA",&dv))dlaaEnabled=dv;ImGui::EndDisabled();
+ ImGui::Text("DLAA: %s",dlaaFault.load()?"FAULT - native TAA":!dlaaEnabled.load()?"OFF":dlaaReplaced.load()?"ON - output copied":"Waiting for valid output");
+ ImGui::Text("Evaluations %u | Display replacements %u",dlaaEvaluated.load(),dlaaReplaced.load());
+ ImGui::TextUnformatted("Use 100% render scale, TAA on. F9 emergency off. Opt-in each boot.");
+ ImGui::TextUnformatted("Current-frame jitter readback may reduce FPS.");
+ ImGui::TextUnformatted("Clarity / DLSS SR / FOV: mapping pending.");
  ImGui::Separator();
  ImGui::TextUnformatted("Integrated read-only rendering capture");
  ImGui::Text("Stored shader bytes: %zu | Captured passes: %u / 160",bytesStored,captures);
@@ -298,6 +345,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  wchar_t exe[32768]{};GetModuleFileNameW(nullptr,exe,32768);const wchar_t* b=wcsrchr(exe,L'\\');b=b?b+1:exe;
  if(_wcsicmp(b,L"NeedForSpeedPayback.exe")!=0){reshade::unregister_addon(addon,reshade_module);return false;}
  root=std::filesystem::path(exe).parent_path()/L"PaybackRenderTrace";
+ try{auto p=std::filesystem::path(exe).parent_path()/L"PaybackNGX";std::filesystem::create_directories(p);ngxDataDir=p.wstring();}catch(...){dlaaFault=true;}
  bool v=false;reshade::get_config_value(nullptr,section,"Enabled",v);enabled=v;
  int p=0;reshade::get_config_value(nullptr,section,"FilmGrain",p);grain=std::clamp(p,0,100);
  p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);
@@ -322,5 +370,5 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
  reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::unregister_event<Event::destroy_device>(DestroyDevice);
- shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();blurState=PaybackBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
+ PaybackDLAA::instance().shutdown();shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();blurState=PaybackBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
