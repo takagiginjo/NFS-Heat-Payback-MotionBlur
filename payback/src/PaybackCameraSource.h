@@ -31,6 +31,7 @@ inline std::filesystem::path output;
 inline uintptr_t imageBase=0;
 inline size_t imageSize=0;
 inline constexpr unsigned maxHits=12;
+inline ULONGLONG lastHit=0;
 inline bool active(){
  auto b=begin.load(),n=GetTickCount64();
  return b&&n>=b&&n<=end.load()&&hits.load()<maxHits;
@@ -65,7 +66,7 @@ inline bool camera(const unsigned char* p,size_t len,float* v){
 // populated it and before Unmap. No writes, memory scanning outside this range,
 // or calls into unknown game functions.
 inline void inspect(const Map& m,const char* kind){
- if(!active()||!m.data||m.size<608)return;
+ if(!active()||!m.data||m.size<608||GetTickCount64()-lastHit<200)return;
  float v[152]{};
  size_t off=0;
  for(;off+608<=m.size;off+=16)if(camera(m.data+off,m.size-off,v))break;
@@ -77,6 +78,7 @@ inline void inspect(const Map& m,const char* kind){
   if(a>=imageBase&&a-imageBase<imageSize){game[g++]=a;hash=(hash^(a-imageBase))*1099511628211ull;}
  }
  if(!g)return;
+ lastHit=GetTickCount64();
  bool first=stacks.insert(hash).second;
  unsigned id=++hits;
  if(first)++unique;
@@ -101,7 +103,7 @@ inline void inspect(const Map& m,const char* kind){
 }
 inline void arm(const std::filesystem::path& path){
  std::scoped_lock guard(mutex);
- begin=0;end=0;maps.clear();stacks.clear();hits=0;unique=0;mapsSeen=0;
+ begin=0;end=0;maps.clear();stacks.clear();hits=0;unique=0;mapsSeen=0;lastHit=0;
  imageBase=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
  const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase);
  if(!dos||dos->e_magic!=IMAGE_DOS_SIGNATURE)return;
