@@ -15,6 +15,7 @@ namespace PaybackCbTap { inline std::atomic<ID3D11Resource*> target{nullptr}; in
  struct Rec{void* p;void* ctx;}; inline Rec ring[512]{}; inline std::atomic<unsigned> ringPos{0};
  inline std::atomic<unsigned> maps{0},mapDiscard{0},mapNoOverwrite{0},updates{0},copies{0}; inline std::atomic<ID3D11Resource*> copySrc{nullptr}; }
 namespace PaybackDLAA {
+struct Transient : std::runtime_error {using std::runtime_error::runtime_error;};
 using Microsoft::WRL::ComPtr;
 // Serialize the complete capture/evaluation/restore transaction with all
 // protected immediate-context callers, including the backend's present path.
@@ -195,15 +196,15 @@ if(id.x<w&&id.y<h){float3 rgb=inputColor.Load(int3(id.xy,0)).rgb;outputColor[id.
         D3D11_TEXTURE2D_DESC desc[3]{};
         const DXGI_FORMAT expected[3]={DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R16G16B16A16_FLOAT};
         for(int i=0;i<3;++i){
-            if(!views[i])throw std::runtime_error("missing target SRV");
-            D3D11_SHADER_RESOURCE_VIEW_DESC vd{};views[i]->GetDesc(&vd);if(vd.Format!=expected[i]||vd.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D||vd.Texture2D.MostDetailedMip!=0)throw std::runtime_error("Payback TAA input format mismatch");
+            if(!views[i])throw Transient("missing target SRV");
+            D3D11_SHADER_RESOURCE_VIEW_DESC vd{};views[i]->GetDesc(&vd);if(vd.Format!=expected[i]||vd.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D||vd.Texture2D.MostDetailedMip!=0)throw Transient("Payback TAA input format mismatch");
             ComPtr<ID3D11Resource> r;views[i]->GetResource(&r);ComPtr<ID3D11Texture2D> t;
             check(r.As(&t),"input texture");t->GetDesc(&desc[i]);
-            if(desc[i].SampleDesc.Count!=1||desc[i].ArraySize!=1)throw std::runtime_error("unsupported array/MSAA");
+            if(desc[i].SampleDesc.Count!=1||desc[i].ArraySize!=1)throw Transient("unsupported array/MSAA");
         }
         if(desc[0].Width!=desc[2].Width||desc[1].Width!=desc[2].Width||
-           desc[0].Height!=desc[2].Height||desc[1].Height!=desc[2].Height)throw std::runtime_error("input dimensions mismatch");
-        if(desc[2].Width<64||desc[2].Width>4096||desc[2].Height<64||desc[2].Height>4096||ow||oh||ldr)throw std::runtime_error("input size bounds");
+           desc[0].Height!=desc[2].Height||desc[1].Height!=desc[2].Height)throw Transient("input dimensions mismatch");
+        if(desc[2].Width<64||desc[2].Width>4096||desc[2].Height<64||desc[2].Height>4096||ow||oh||ldr)throw Transient("input size bounds");
         if(!feature)init(c.Get(),desc[2].Width,desc[2].Height,runtime,ow,oh,ldr);
         if(width!=desc[2].Width||height!=desc[2].Height)throw std::runtime_error("size changed during bounded test");
         if((ow&&outputWidth!=ow)||(oh&&outputHeight!=oh)||ldr!=ldrInput)throw std::runtime_error("output configuration changed during bounded test");
@@ -221,21 +222,24 @@ if(id.x<w&&id.y<h){float3 rgb=inputColor.Load(int3(id.xy,0)).rgb;outputColor[id.
 #ifdef PAYBACK_DLAA_DISPLAY
         // Provisional projection-derived interpretation, bounded visual test.
         // CB0[11..13]/[15..17] contain unjittered/jittered inverse rays.
-        if(!beforeCB||count!=32)throw std::runtime_error("no complete TAA constant window");
+        if(!beforeCB)throw Transient("missing TAA CB0");
         D3D11_BUFFER_DESC cbd{};beforeCB->GetDesc(&cbd);
-        if(uint64_t(first)*16+512>cbd.ByteWidth)throw std::runtime_error("TAA constants outside buffer");
-        if(!cbReadback){D3D11_BUFFER_DESC rd{};rd.ByteWidth=512;rd.Usage=D3D11_USAGE_STAGING;rd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        // Captured CS declares CB0[23], not 32. Read only the declared bytes.
+        constexpr UINT required=23*16;
+        if((count&&count<23)||uint64_t(first)*16+required>cbd.ByteWidth)throw Transient("short TAA CB0: first="+std::to_string(first)+" count="+std::to_string(count)+" bytes="+std::to_string(cbd.ByteWidth));
+        if(!cbReadback){D3D11_BUFFER_DESC rd{};rd.ByteWidth=required;rd.Usage=D3D11_USAGE_STAGING;rd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
             check(device->CreateBuffer(&rd,nullptr,&cbReadback),"CB readback");}
-        D3D11_BOX box{};box.left=first*16;box.right=box.left+512;box.bottom=box.back=1;
+        D3D11_BOX box{};box.left=first*16;box.right=box.left+required;box.bottom=box.back=1;
         c->CopySubresourceRegion(cbReadback.Get(),0,0,0,0,beforeCB.Get(),0,&box);
         // First Payback diagnostic: exact current-frame values, no Halton prediction.
         float v[128]{};
         D3D11_MAPPED_SUBRESOURCE mapped{};
         check(c->Map(cbReadback.Get(),0,D3D11_MAP_READ,0,&mapped),"map Payback TAA constants");
-        memcpy(v,mapped.pData,sizeof(v));c->Unmap(cbReadback.Get(),0);++stalledReads;
+        memcpy(v,mapped.pData,required);c->Unmap(cbReadback.Get(),0);++stalledReads;
         unsigned actualW=0,actualH=0;memcpy(&actualW,v,4);memcpy(&actualH,v+1,4);
-        if(actualW!=width||actualH!=height)throw std::runtime_error("Payback TAA CB size mismatch");
-        const auto projection=HeatProjection::decode(v,width,height);
+        if(actualW!=width||actualH!=height)throw Transient("Payback TAA CB size mismatch");
+        HeatProjection::Values projection{};
+        try{projection=HeatProjection::decode(v,width,height);}catch(const std::exception& e){throw Transient(e.what());}
         jitterX=projection.jitterX;jitterY=projection.jitterY;
         verticalFov=projection.verticalFov;nearPlane=projection.nearPlane;farPlane=projection.farPlane;
         // cb0[22].z is frame time (seconds). cb0[22].x is not yet a
