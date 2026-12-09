@@ -3,6 +3,7 @@
 #include <bcrypt.h>
 #include "PaybackPostFX.h"
 #include "PaybackBlur.h"
+#include "PaybackNativeBlur.h"
 #include "PaybackRockport.h"
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -45,6 +46,9 @@ std::atomic<int> grain{0},sharp{0},ao{100},bloom{100};
 std::atomic<unsigned> matches[3]{},applied[3]{},skipped{0};
 PaybackPostFX::Patch postFX;
 PaybackBlur::State blurState;
+PaybackNativeBlur::State nativeBlurState;
+std::atomic<int> blurMode{1},nativeShutter{100};
+std::atomic<bool> nativeHighSamples{false};
 PaybackRockport::State rockportState;
 std::atomic<bool> dlaaEnabled{false},dlaaFault{false};
 std::atomic<unsigned> dlaaEvaluated{0},dlaaReplaced{0},dlaaSkipped{0};
@@ -174,7 +178,15 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32
  bool isBlur=false;
  PaybackPostFX::Kind kind{};
  {std::scoped_lock g(lock);isBlur=!cs&&blurTargets.count(h)!=0;auto i=nativeTargets.find(h);if(!isBlur&&i==nativeTargets.end())return false;if(!isBlur)kind=i->second;}
- if(isBlur){++blurMatches;if(!blurEnabled||blurFault)return false;Guard guard;try{bool ok=blurState.apply(c,shutter.load(),rejection.load(),silhouette.load(),trails.load(),headlights.load(),issue);if(ok){if(++blurApplied==1)log("[PaybackVMB] Vector blur applied.");}else ++blurSkipped;return ok;}catch(...){blurFault=true;log("[PaybackVMB] Disabled after exception.");return false;}}
+ if(isBlur){
+ ++blurMatches;int m=blurMode.load();if(m==0||blurFault)return false;
+ if(m==1&&nativeShutter.load()==100&&!nativeHighSamples.load())return false;
+ Guard guard;try{
+ bool ok=m==1?nativeBlurState.apply(c,nativeShutter.load(),nativeHighSamples.load(),issue):
+ blurState.apply(c,shutter.load(),rejection.load(),silhouette.load(),trails.load(),headlights.load(),issue);
+ if(ok){if(++blurApplied==1)log(m==1?"[PaybackMB] Original shader input override applied.":"[PaybackVMB] Vector blur applied.");}else ++blurSkipped;return ok;
+ }catch(...){blurFault=true;log("[PaybackMB] Disabled after exception.");return false;}
+ }
  unsigned k=static_cast<unsigned>(kind);if((k==0)==cs)return false;
  ++matches[k];
  bool native=enabled&&!fault;
@@ -284,12 +296,13 @@ void DestroyDevice(device* d){
  if(d->get_api()!=device_api::d3d11)return;
  if(postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=PaybackPostFX::Patch{};
  if(blurState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))blurState=PaybackBlur::State{};
+ if(nativeBlurState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))nativeBlurState=PaybackNativeBlur::State{};
  if(rockportState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))rockportState=PaybackRockport::State{};
  auto& backend=PaybackDLAA::instance();if(backend.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native())){backend.shutdown();backend=PaybackDLAA::Backend{};dlaaWasEnabled=false;}
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
- ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.5");
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.6");
  ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
  bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
@@ -307,13 +320,21 @@ void Overlay(effect_runtime*){
  if(fault)ImGui::TextUnformatted("Native override error: restart, see ReShade.log.");
  ImGui::TextUnformatted("Unmatched shaders stay stock; controls remain disabled.");
  ImGui::Separator();
- ImGui::TextUnformatted("Vector Motion Blur (experimental)");
- bool bv=blurEnabled.load();if(ImGui::Checkbox("Enable Vector Motion Blur",&bv)){blurEnabled=bv;reshade::set_config_value(nullptr,section,"VMB",bv);}
+ ImGui::TextUnformatted("Motion Blur");
+ int bm=blurMode.load();if(ImGui::Combo("Blur mode",&bm,"Original (stock)\0Enhanced Native\0Vector (experimental)\0")){blurMode=bm;reshade::set_config_value(nullptr,section,"BlurMode",bm);}
+ if(bm==1){
+ int ns=nativeShutter.load();if(ImGui::SliderInt("Native shutter speed",&ns,0,200,"%d%%")){nativeShutter=ns;reshade::set_config_value(nullptr,section,"NativeShutter",ns);}
+ bool nq=nativeHighSamples.load();if(ImGui::Checkbox("Enhanced native sampling (up to 32)",&nq)){nativeHighSamples=nq;reshade::set_config_value(nullptr,section,"NativeHighSamples",nq);}
+ ImGui::TextUnformatted("100% = stock length; 0% = no blur on matched pass.");
+ ImGui::TextUnformatted("Original shader retained. Stock adaptive sampling by default.");
+ }
+ if(bm==2){
  auto bs=[&](const char* label,const char* key,std::atomic<int>& value,int max){int p=value.load();ImGui::BeginDisabled(blurMatches.load()==0);if(ImGui::SliderInt(label,&p,0,max,"%d%%")){value=p;reshade::set_config_value(nullptr,section,key,p);}ImGui::EndDisabled();};
  bs("Shutter speed","Shutter",shutter,200);ImGui::TextUnformatted("Samples: 32");
  bs("Depth / motion rejection","Rejection",rejection,100);bs("Silhouette protection","Silhouette",silhouette,100);bs("Bright trail rejection","BrightTrails",trails,100);
  bs("Headlight trail rejection","HeadlightTrails",headlights,100);
- ImGui::Text("VMB matched %u | applied %u | skipped %u",blurMatches.load(),blurApplied.load(),blurSkipped.load());
+ }
+ ImGui::Text("MB matched %u | applied %u | skipped %u",blurMatches.load(),blurApplied.load(),blurSkipped.load());
  if(blurFault)ImGui::TextUnformatted("VMB suspended after error; restart.");
  ImGui::Separator();
  ImGui::TextUnformatted("Rockport atmosphere (native SDR scene)");
@@ -372,7 +393,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);
  p=100;reshade::get_config_value(nullptr,section,"AOIntensity",p);ao=std::clamp(p,0,200);
  p=100;reshade::get_config_value(nullptr,section,"BloomIntensity",p);bloom=std::clamp(p,0,300);
- bool bv=false;reshade::get_config_value(nullptr,section,"VMB",bv);blurEnabled=bv;
+ int bm=1;reshade::get_config_value(nullptr,section,"BlurMode",bm);blurMode=std::clamp(bm,0,2);
+ int ns=100;reshade::get_config_value(nullptr,section,"NativeShutter",ns);nativeShutter=std::clamp(ns,0,200);
+ bool nq=false;reshade::get_config_value(nullptr,section,"NativeHighSamples",nq);nativeHighSamples=nq;
  p=50;reshade::get_config_value(nullptr,section,"Shutter",p);shutter=std::clamp(p,0,200);
  p=50;reshade::get_config_value(nullptr,section,"Rejection",p);rejection=std::clamp(p,0,100);
  p=0;reshade::get_config_value(nullptr,section,"Silhouette",p);silhouette=std::clamp(p,0,100);
@@ -392,5 +415,5 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
  reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::unregister_event<Event::destroy_device>(DestroyDevice);
- PaybackDLAA::instance().shutdown();shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();compositeTargets.clear();blurState=PaybackBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
+ PaybackDLAA::instance().shutdown();shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();compositeTargets.clear();blurState=PaybackBlur::State{};nativeBlurState=PaybackNativeBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
