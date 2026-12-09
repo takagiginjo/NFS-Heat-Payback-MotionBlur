@@ -1,15 +1,13 @@
-# Payback Enhanced SDR — alpha 0.1
+# Payback Enhanced SDR — alpha 0.2
 
-Independent native SDR add-on, not a modified RenoDX binary. No HDR swapchain upgrades, colorspace calls, tonemapper replacement, or output resource-format changes. The game retains its native SDR tone mapper.
+Independent native SDR add-on; no RenoDX shader assets, HDR hooks, swapchain format changes, or tonemapper replacement. Install ReShade 6.8 full add-on support. Remove RenoDX and the earlier probe from the game directory for baseline testing. Replace NFSPaybackEnhancedSDR.addon64 with this build. Keep TAA enabled and resolution scale at 100%.
 
-## Installation and first capture
+The native controls are now mapped against the original Payback capture:
+- Post-TAA sharpening: CS E99E4AE2, CB0[22].w, default 0%. This scales the display sharpening coefficient (3.5 times the parameter) after the unsharpened temporal history store.
+- Grain: PS 17302841, CB0[1].xyz, default 0%; bloom: same shader CB0[7].xyz, default 100%. Original LUT, tonemapping and distortion untouched.
+- AO intensity: CS 1F594247, CB0[3].x, default 100%, scales AO exponent. AO radius and higher resolution are not implemented.
+- Optional Vector Motion Blur: PS C3C044E3, exact captured hash and view/constant-window checks. Heat-derived centered motion-vector sampling, 32 taps, shutter 50%, rejection 50%, optional silhouette and bright-trail protection at 0%. Shutter zero disables blur while replacement is enabled; disabling VMB restores stock. Experimental, not gameplay validated.
 
-Install ReShade 6.8 full add-on support. Back up and temporarily move RenoDX and the earlier NFSPaybackRenderProbe.addon64 outside the game directory. Copy NFSPaybackEnhancedSDR.addon64 next to NeedForSpeedPayback.exe. Windows HDR off, TAA/TXAA enabled, native resolution scale. Leave Evolution Works installed for your normal configuration, but record whether it is present.
+Turn on Enable verified native controls and compare at 0 vs 100% sharpening and grain. Independently enable VMB and compare at shutter 0/50/100. Check applied and skipped counters. Capture baseline with both overrides off; if a shader changes it remains stock. Send ReShade.log and new screenshots/trace. Clarity sharpening, Rockport, CA, DLAA/DLSS, FOV and advanced AO are pending.
 
-Open ReShade's Payback Enhanced SDR panel. Native controls are opt-in; unmatched shader identities leave their controls disabled. Grain and stock TAA sharpening target zero by default when enabled; AO remains at stock. The exact SHA-256 identities are verified against our Heat captures, not yet Payback. Native controls only execute when exact identity and expected bound constant window are present; grain also checks output view format and LUT type.
-
-For the baseline, leave native controls disabled. Capture daylight driving, night driving, and garage separately. ZIP PaybackRenderTrace and ReShade.log. Capture may briefly stutter due to GPU constant-buffer readbacks. Do not install the Heat add-ons alongside this build.
-
-Bloom, chromatic aberration, Rockport, Clarity sharpening, Vector Motion Blur, DLAA/DLSS, camera controls and improved AO sampling are pending actual Payback shader or camera mapping. No unsupported controls are exposed as working features.
-
-No third-party Payback RenoDX shaders or binary are bundled.
+All original game shaders remain installed, and no original bytecode is distributed.
