@@ -15,7 +15,7 @@ struct State{
   D3D11_BUFFER_DESC bd{};bd.ByteWidth=32;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
   return SUCCEEDED(d->CreateBuffer(&bd,nullptr,&controls));
  }
- template<class Issue> bool apply(ID3D11DeviceContext* ctx,int shutter,int reject,int silhouette,int trails,Issue issue){
+ template<class Issue> bool apply(ID3D11DeviceContext* ctx,int shutter,int reject,int silhouette,int trails,int headlights,Issue issue){
   ComPtr<ID3D11DeviceContext1> c;if(FAILED(ctx->QueryInterface(IID_PPV_ARGS(&c))))return false;
   // Validate the capture's depth, HDR scene, local vectors, tiles, and vector/depth
   // resources before using the same native decoder. No assumptions about screen size.
@@ -46,7 +46,7 @@ struct State{
    ~Restore(){c->PSSetShader(ps,nullptr,0);if(cb)c->PSSetConstantBuffers1(13,1,&cb,&first,&count);else c->PSSetConstantBuffers(13,1,&cb);}
   } restore{c.Get(),original.Get(),old.Get(),first,count};
   // Heat's centered vector path; 32 taps, shutter percentage scales span.
-  const float v[8]={float(shutter)*2.0f,100.0f,32.0f,float(reject),1.0f,float(silhouette),float(trails),0.0f};
+  const float v[8]={float(shutter)*2.0f,100.0f,32.0f,float(reject),1.0f,float(silhouette),float(trails),float(headlights)};
   c->UpdateSubresource(controls.Get(),0,nullptr,v,0,0);
   c->PSSetShader(shader.Get(),nullptr,0);c->PSSetConstantBuffers(13,1,controls.GetAddressOf());
   issue(ctx);return true;
