@@ -21,20 +21,31 @@ jobs:
         run: |
           git clone --depth 1 --branch v6.8.0 --recurse-submodules --shallow-submodules https://github.com/crosire/reshade.git "$env:RUNNER_TEMP/reshade"
           if ($LASTEXITCODE) { throw 'ReShade clone failed' }
+      - name: Fetch official NVIDIA NGX SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $ngx="$env:RUNNER_TEMP/ngx"
+          ./enhanced/tools/Get-NgxHeaders.ps1 -Destination $ngx -Tag v310.9.16
+          $prefix='https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64'
+          Invoke-WebRequest "$prefix/x64/nvsdk_ngx_d.lib" -OutFile "$ngx/nvsdk_ngx_d.lib"
+          Invoke-WebRequest "$prefix/rel/nvngx_dlss.dll" -OutFile "$ngx/nvngx_dlss.dll"
+          if ((Get-FileHash "$ngx/nvngx_dlss.dll" -Algorithm SHA256).Hash -ne 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E') { throw 'DLSS runtime hash mismatch' }
       - name: Compile Payback Enhanced SDR
         shell: pwsh
         run: |
-          $sdk="$env:RUNNER_TEMP/reshade"
+          $sdk="$env:RUNNER_TEMP/reshade"; $ngx="$env:RUNNER_TEMP/ngx"
           New-Item -ItemType Directory -Force dist | Out-Null
           $fxc=Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (!$fxc) { throw 'FXC not found' }
           & $fxc.FullName /nologo /T ps_5_0 /E main /O3 /Fh payback/src/payback_blur.inc /Vn kPaybackBlur shaders/motionblur.hlsl
           if ($LASTEXITCODE) { throw 'Payback vector blur shader compilation failed' }
-          & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" payback/src/enhanced_sdr.cpp d3d11.lib d3dcompiler.lib user32.lib dxguid.lib bcrypt.lib /link /OUT:dist/NFSPaybackEnhancedSDR.addon64
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MD /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" "/I$ngx" payback/src/enhanced_sdr.cpp "$ngx/nvsdk_ngx_d.lib" d3d11.lib d3dcompiler.lib user32.lib dxgi.lib dxguid.lib bcrypt.lib advapi32.lib /link /OUT:dist/NFSPaybackEnhancedSDR.addon64
           if ($LASTEXITCODE) { throw 'Payback Enhanced compilation failed' }
-          Copy-Item payback/README.md dist/
+          Copy-Item "$ngx/nvngx_dlss.dll" dist/
+          Copy-Item payback/README.md,enhanced/LICENSE-upstream.txt dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSPayback-Enhanced-SDR-alpha-0.3
+          name: NFSPayback-Enhanced-SDR-alpha-0.4
           path: dist/
           if-no-files-found: error
