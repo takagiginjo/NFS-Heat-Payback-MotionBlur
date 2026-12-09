@@ -47,13 +47,13 @@ PaybackPostFX::Patch postFX;
 PaybackBlur::State blurState;
 PaybackRockport::State rockportState;
 std::atomic<bool> dlaaEnabled{false},dlaaFault{false};
-std::atomic<unsigned> dlaaEvaluated{0},dlaaReplaced{0};
+std::atomic<unsigned> dlaaEvaluated{0},dlaaReplaced{0},dlaaSkipped{0};
 bool dlaaWasEnabled=false;ULONGLONG dlaaLastPass=0;
 std::wstring ngxDataDir;
 std::atomic<bool> rockportEnabled{false},rockportFault{false};
 std::atomic<int> rockport{100},contrast{112},saturation{88},vibrancy{92},temperature{-10},shadowTint{18},highlightWarmth{8},crush{10},vignette{12};
 std::atomic<unsigned> rockportApplied{0},rockportSkipped{0};
-std::unordered_set<uint64_t> blurTargets;
+std::unordered_set<uint64_t> blurTargets,compositeTargets;
 std::atomic<bool> blurEnabled{false},blurFault{false};
 std::atomic<int> shutter{50},rejection{50},silhouette{0},trails{0};
 std::atomic<unsigned> blurMatches{0},blurApplied{0},blurSkipped{0};
@@ -90,6 +90,7 @@ void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject*
   const auto& s=*static_cast<const shader_desc*>(objs[i].data);
   if(!s.code||!s.code_size||s.code_size>1024*1024||bytesStored+s.code_size>budget)continue;
   if(shaders.count(p.handle))continue;
+  if(cs&&s.code_size==3064&&sha256(s.code,s.code_size)=="5b93e4907bf5b4f3f823a2bf600857cbe190f633e55e197b4165b53474ead5cd"){compositeTargets.insert(p.handle);log("[PaybackRockport] Verified final compositor detected.");}
   if(!cs&&s.code_size==7228&&sha256(s.code,s.code_size)=="c39c0f36a35e1c4b0b4107adf8a210fa29d2cd56a8eb3b6e280f3f2972805f74"){blurTargets.insert(p.handle);log("[PaybackVMB] Exact native blur detected.");}
   if((!cs&&s.code_size==1704)||(cs&&(s.code_size==11604||s.code_size==13428))){
    auto hash=sha256(s.code,s.code_size);
@@ -100,7 +101,7 @@ void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject*
   bytesStored+=sh.bytes.size();shaders.emplace(p.handle,std::move(sh));
  }
 }
-void DestroyPipeline(device*,pipeline p){std::scoped_lock g(lock);nativeTargets.erase(p.handle);blurTargets.erase(p.handle);auto i=shaders.find(p.handle);if(i!=shaders.end()){bytesStored-=i->second.bytes.size();shaders.erase(i);}}
+void DestroyPipeline(device*,pipeline p){std::scoped_lock g(lock);nativeTargets.erase(p.handle);blurTargets.erase(p.handle);compositeTargets.erase(p.handle);auto i=shaders.find(p.handle);if(i!=shaders.end()){bytesStored-=i->second.bytes.size();shaders.erase(i);}}
 void tex(std::ostream& out,ID3D11View* view){
  if(!view){out<<" none";return;}
  ComPtr<ID3D11ShaderResourceView> srv;ComPtr<ID3D11UnorderedAccessView> uav;ComPtr<ID3D11RenderTargetView> rtv;
@@ -177,7 +178,7 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32
  unsigned k=static_cast<unsigned>(kind);if((k==0)==cs)return false;
  ++matches[k];
  bool native=enabled&&!fault;
- bool grade=k==0&&rockportEnabled&&!rockportFault&&rockport.load()>0;
+ bool grade=false; // Grade exclusively at final compositor to avoid double application.
  int p=native?(k==0?grain.load():k==1?sharp.load():ao.load()):100,b=native&&k==0?bloom.load():100;
  bool dlaa=k==1&&cs&&dlaaEnabled&&!dlaaFault;
  if(k==1&&!dlaa)dlaaWasEnabled=false;
@@ -191,11 +192,11 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32
    DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
    if(pid==GetCurrentProcessId()&&(GetAsyncKeyState(VK_F9)&0x8000))throw std::runtime_error("F9 emergency disable");
    ComPtr<ID3D11ShaderResourceView> input;c->CSGetShaderResources(3,1,&input);
-   if(!input)throw std::runtime_error("missing scene color");
+   if(!input)throw PaybackDLAA::Transient("missing scene color");
    ComPtr<ID3D11Resource> res;input->GetResource(&res);
    ComPtr<ID3D11Texture2D> tex;PaybackDLAA::check(res.As(&tex),"scene color texture");
    D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
-   if(dispatchX!=(td.Width+7)/8||dispatchY!=(td.Height+7)/8)throw std::runtime_error("partial TAA dispatch");
+   if(dispatchX!=(td.Width+7)/8||dispatchY!=(td.Height+7)/8)throw PaybackDLAA::Transient("partial TAA dispatch");
    ComPtr<ID3D11Device> dev;c->GetDevice(&dev);
    if(backend.device&&(backend.device.Get()!=dev.Get()||backend.width!=td.Width||backend.height!=td.Height)){
     backend.shutdown();backend=PaybackDLAA::Backend{};dlaaWasEnabled=false;
@@ -211,6 +212,8 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32
    if(!issued)original();
    if(backend.display(c)){if(++dlaaReplaced==1||dlaaReplaced.load()%600==0)log("[PaybackDLAA] DLAA display replaced: "+PaybackDLAA::lastDisplayDiag());}
    return true;
+  }catch(const PaybackDLAA::Transient& e){
+   backend.forceHistoryReset=true;dlaaWasEnabled=false;auto n=++dlaaSkipped;if(n==1||n%120==0)log(std::string("[PaybackDLAA] Temporary native TAA: ")+e.what());
   }catch(const std::exception& e){dlaaFault=true;backend.failed=true;log(std::string("[PaybackDLAA] FAIL, native TAA fallback: ")+e.what());}
   catch(...){dlaaFault=true;backend.failed=true;log("[PaybackDLAA] FAIL, native TAA fallback: unknown exception");}
   if(issued)return true;
@@ -259,6 +262,22 @@ bool DrawIndexed(command_list* c,uint32_t v,uint32_t n,uint32_t first,int32_t ba
 bool Dispatch(command_list* c,uint32_t x,uint32_t y,uint32_t z){
  if(inside||x<4||y<4||z!=1)return false;
  capture(c,true,x,y,z);
+ if(rockportEnabled&&!rockportFault&&rockport.load()>0&&c->get_device()->get_api()==device_api::d3d11){
+  auto* ctx=reinterpret_cast<ID3D11DeviceContext*>(c->get_native());
+  if(ctx&&ctx->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE){
+   ComPtr<ID3D11ComputeShader> sh;ctx->CSGetShader(&sh,nullptr,nullptr);bool match=false;
+   {std::scoped_lock g(lock);match=compositeTargets.count(reinterpret_cast<uint64_t>(sh.Get()))!=0;}
+   if(match){
+    Guard guard;bool issued=false;
+    try{
+     PaybackRockport::Params p{rockport.load()/100.f,contrast.load()/100.f,saturation.load()/100.f,vibrancy.load()/100.f,temperature.load()/100.f,shadowTint.load()/100.f,highlightWarmth.load()/100.f,crush.load()/100.f,vignette.load()/100.f,{0,0,0}};
+     if(rockportState.composite(ctx,p,x,y,[&]{ctx->Dispatch(x,y,z);issued=true;})){if(++rockportApplied==1)log("[PaybackRockport] Final compositor scene grade applied.");return true;}
+     if(++rockportSkipped==1)log("[PaybackRockport] Final composite bindings unsupported.");
+    }catch(...){rockportFault=true;log("[PaybackRockport] Final composite grade suspended after error.");}
+    if(issued)return true;
+   }
+  }
+ }
  return Override(c,true,[&](ID3D11DeviceContext* ctx){ctx->Dispatch(x,y,z);},x,y);
 }
 void DestroyDevice(device* d){
@@ -270,7 +289,7 @@ void DestroyDevice(device* d){
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
- ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.4");
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.5");
  ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
  bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
@@ -321,7 +340,8 @@ void Overlay(effect_runtime*){
  ImGui::TextUnformatted("NVIDIA DLAA (native resolution diagnostic)");
  bool dv=dlaaEnabled.load();ImGui::BeginDisabled(dlaaFault.load());if(ImGui::Checkbox("Enable DLAA",&dv))dlaaEnabled=dv;ImGui::EndDisabled();
  ImGui::Text("DLAA: %s",dlaaFault.load()?"FAULT - native TAA":!dlaaEnabled.load()?"OFF":dlaaReplaced.load()?"ON - output copied":"Waiting for valid output");
- ImGui::Text("Evaluations %u | Display replacements %u",dlaaEvaluated.load(),dlaaReplaced.load());
+ ImGui::Text("Evaluations %u | Display replacements %u | Temporary skips %u",dlaaEvaluated.load(),dlaaReplaced.load(),dlaaSkipped.load());
+ ImGui::Text("Overlay FPS (approx.): %.1f",ImGui::GetIO().Framerate);
  ImGui::TextUnformatted("Use 100% render scale, TAA on. F9 emergency off. Opt-in each boot.");
  ImGui::TextUnformatted("Current-frame jitter readback may reduce FPS.");
  ImGui::TextUnformatted("Clarity / DLSS SR / FOV: mapping pending.");
@@ -370,5 +390,5 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
  reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::unregister_event<Event::destroy_device>(DestroyDevice);
- PaybackDLAA::instance().shutdown();shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();blurState=PaybackBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
+ PaybackDLAA::instance().shutdown();shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();compositeTargets.clear();blurState=PaybackBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
