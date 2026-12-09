@@ -4,6 +4,7 @@
 #include "PaybackPostFX.h"
 #include "PaybackBlur.h"
 #include "PaybackNativeBlur.h"
+#include "PaybackCameraSource.h"
 #include "PaybackRockport.h"
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -422,7 +423,7 @@ void DestroyDevice(device* d){
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
- ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.7.1 (geometry probe)");
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.7.2 (camera source probe)");
  ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
  bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
@@ -488,6 +489,15 @@ void Overlay(effect_runtime*){
  ImGui::TextUnformatted("Current-frame jitter readback may reduce FPS.");
  ImGui::TextUnformatted("Clarity / DLSS SR: mapping pending.");
  ImGui::Separator();
+ ImGui::TextUnformatted("Camera source trace (no external console required)");
+ if(ImGui::Button("Trace camera source (12 sec, 2 sec delay)")){
+  try{PaybackCameraSource::arm(root/("CameraSource-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(++serial)));}
+  catch(...){PaybackCameraSource::stop();}
+ }
+ ImGui::Text("Mapped buffers %u | Camera matches %u / 12 | Call stacks %u",PaybackCameraSource::mapsSeen.load(),PaybackCameraSource::hits.load(),PaybackCameraSource::unique.load());
+ if(ImGui::Button("Stop camera source trace"))PaybackCameraSource::stop();
+ ImGui::TextUnformatted("Read-only upload trace. No camera override yet.");
+ ImGui::Separator();
  ImGui::TextUnformatted("Camera projection probe (read-only)");
  int tag=cameraTag.load();if(ImGui::Combo("Camera being tested",&tag,"Dynamic chase\0Near chase\0Far chase\0Hood / bumper\0Other\0"))cameraTag=tag;
  if(ImGui::Button("Capture camera FOV (12 sec, 2 sec delay)")){
@@ -549,6 +559,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  read("RockportIntensity",rockport,100,0,200);read("Contrast",contrast,112,50,150);read("Saturation",saturation,88,0,200);read("Vibrancy",vibrancy,92,0,200);
  read("Temperature",temperature,-10,-100,100);read("ShadowTint",shadowTint,18,0,100);read("HighlightWarmth",highlightWarmth,8,0,100);read("BlackCrush",crush,10,0,100);read("Vignette",vignette,12,0,100);
  reshade::register_event<Event::destroy_device>(DestroyDevice);
+ reshade::register_event<Event::map_buffer_region>(PaybackCameraSource::onMap);
+ reshade::register_event<Event::unmap_buffer_region>(PaybackCameraSource::onUnmap);
+ reshade::register_event<Event::update_buffer_region>(PaybackCameraSource::onUpdate);
+ reshade::register_event<Event::update_buffer_region_command>(PaybackCameraSource::onUpdateCommand);
  reshade::register_event<Event::init_pipeline>(InitPipeline);reshade::register_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::register_event<Event::draw>(Draw);reshade::register_event<Event::draw_indexed>(DrawIndexed);reshade::register_event<Event::dispatch>(Dispatch);
  reshade::register_overlay("NFS Payback Enhanced SDR",Overlay);return true;
@@ -558,5 +572,10 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
  reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::unregister_event<Event::destroy_device>(DestroyDevice);
+ reshade::unregister_event<Event::map_buffer_region>(PaybackCameraSource::onMap);
+ reshade::unregister_event<Event::unmap_buffer_region>(PaybackCameraSource::onUnmap);
+ reshade::unregister_event<Event::update_buffer_region>(PaybackCameraSource::onUpdate);
+ reshade::unregister_event<Event::update_buffer_region_command>(PaybackCameraSource::onUpdateCommand);
+ PaybackCameraSource::stop();
  PaybackDLAA::instance().shutdown();shaders.clear();vertexShaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();compositeTargets.clear();blurState=PaybackBlur::State{};nativeBlurState=PaybackNativeBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
