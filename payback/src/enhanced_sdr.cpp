@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include "PaybackPostFX.h"
+#include "PaybackBlur.h"
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -39,6 +40,11 @@ std::atomic<bool> enabled{false},fault{false};
 std::atomic<int> grain{0},sharp{0},ao{100},bloom{100};
 std::atomic<unsigned> matches[3]{},applied[3]{},skipped{0};
 PaybackPostFX::Patch postFX;
+PaybackBlur::State blurState;
+std::unordered_set<uint64_t> blurTargets;
+std::atomic<bool> blurEnabled{false},blurFault{false};
+std::atomic<int> shutter{50},rejection{50},silhouette{0},trails{0};
+std::atomic<unsigned> blurMatches{0},blurApplied{0},blurSkipped{0};
 std::string sha256(const void* data,size_t size){
  if(!data||size>0xffffffffull)return {};
  BCRYPT_ALG_HANDLE a=nullptr;BCRYPT_HASH_HANDLE h=nullptr;UCHAR result[32]{};
@@ -72,6 +78,7 @@ void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject*
   const auto& s=*static_cast<const shader_desc*>(objs[i].data);
   if(!s.code||!s.code_size||s.code_size>1024*1024||bytesStored+s.code_size>budget)continue;
   if(shaders.count(p.handle))continue;
+  if(!cs&&s.code_size==7228&&sha256(s.code,s.code_size)=="c39c0f36a35e1c4b0b4107adf8a210fa29d2cd56a8eb3b6e280f3f2972805f74"){blurTargets.insert(p.handle);log("[PaybackVMB] Exact native blur detected.");}
   if((!cs&&s.code_size==1704)||(cs&&(s.code_size==11604||s.code_size==13428))){
    auto hash=sha256(s.code,s.code_size);
    int k=hash==grainHash?0:hash==sharpHash?1:hash==aoHash?2:-1;
@@ -81,7 +88,7 @@ void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject*
   bytesStored+=sh.bytes.size();shaders.emplace(p.handle,std::move(sh));
  }
 }
-void DestroyPipeline(device*,pipeline p){std::scoped_lock g(lock);nativeTargets.erase(p.handle);auto i=shaders.find(p.handle);if(i!=shaders.end()){bytesStored-=i->second.bytes.size();shaders.erase(i);}}
+void DestroyPipeline(device*,pipeline p){std::scoped_lock g(lock);nativeTargets.erase(p.handle);blurTargets.erase(p.handle);auto i=shaders.find(p.handle);if(i!=shaders.end()){bytesStored-=i->second.bytes.size();shaders.erase(i);}}
 void tex(std::ostream& out,ID3D11View* view){
  if(!view){out<<" none";return;}
  ComPtr<ID3D11ShaderResourceView> srv;ComPtr<ID3D11UnorderedAccessView> uav;ComPtr<ID3D11RenderTargetView> rtv;
@@ -151,8 +158,10 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue){
  uint64_t h=0;
  if(cs){ComPtr<ID3D11ComputeShader> sh;c->CSGetShader(&sh,nullptr,nullptr);h=reinterpret_cast<uint64_t>(sh.Get());}
  else{ComPtr<ID3D11PixelShader> sh;c->PSGetShader(&sh,nullptr,nullptr);h=reinterpret_cast<uint64_t>(sh.Get());}
- PaybackPostFX::Kind kind;
- {std::scoped_lock g(lock);auto i=nativeTargets.find(h);if(i==nativeTargets.end())return false;kind=i->second;}
+ bool isBlur=false;
+ PaybackPostFX::Kind kind{};
+ {std::scoped_lock g(lock);isBlur=!cs&&blurTargets.count(h)!=0;auto i=nativeTargets.find(h);if(!isBlur&&i==nativeTargets.end())return false;if(!isBlur)kind=i->second;}
+ if(isBlur){++blurMatches;if(!blurEnabled||blurFault)return false;Guard guard;try{bool ok=blurState.apply(c,shutter.load(),rejection.load(),silhouette.load(),trails.load(),issue);if(ok){if(++blurApplied==1)log("[PaybackVMB] Vector blur applied.");}else ++blurSkipped;return ok;}catch(...){blurFault=true;log("[PaybackVMB] Disabled after exception.");return false;}}
  unsigned k=static_cast<unsigned>(kind);if((k==0)==cs)return false;
  ++matches[k];
  if(!enabled||fault)return false;
@@ -196,7 +205,9 @@ bool Dispatch(command_list* c,uint32_t x,uint32_t y,uint32_t z){
  return Override(c,true,[&](ID3D11DeviceContext* ctx){ctx->Dispatch(x,y,z);});
 }
 void DestroyDevice(device* d){
- if(d->get_api()==device_api::d3d11&&postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=PaybackPostFX::Patch{};
+ if(d->get_api()!=device_api::d3d11)return;
+ if(postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=PaybackPostFX::Patch{};
+ if(blurState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))blurState=PaybackBlur::State{};
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
@@ -218,7 +229,14 @@ void Overlay(effect_runtime*){
  if(fault)ImGui::TextUnformatted("Native override error: restart, see ReShade.log.");
  ImGui::TextUnformatted("Unmatched shaders stay stock; controls remain disabled.");
  ImGui::Separator();
- ImGui::TextUnformatted("Clarity / Rockport / VMB / DLAA / FOV: mapping pending.");
+ ImGui::TextUnformatted("Vector Motion Blur (experimental)");
+ bool bv=blurEnabled.load();if(ImGui::Checkbox("Enable Vector Motion Blur",&bv)){blurEnabled=bv;reshade::set_config_value(nullptr,section,"VMB",bv);}
+ auto bs=[&](const char* label,const char* key,std::atomic<int>& value,int max){int p=value.load();ImGui::BeginDisabled(blurMatches.load()==0);if(ImGui::SliderInt(label,&p,0,max,"%d%%")){value=p;reshade::set_config_value(nullptr,section,key,p);}ImGui::EndDisabled();};
+ bs("Shutter speed","Shutter",shutter,200);ImGui::TextUnformatted("Samples: 32");
+ bs("Depth / motion rejection","Rejection",rejection,100);bs("Silhouette protection","Silhouette",silhouette,100);bs("Bright trail rejection","BrightTrails",trails,100);
+ ImGui::Text("VMB matched %u | applied %u | skipped %u",blurMatches.load(),blurApplied.load(),blurSkipped.load());
+ if(blurFault)ImGui::TextUnformatted("VMB suspended after error; restart.");
+ ImGui::TextUnformatted("Clarity / Rockport / DLAA / FOV: mapping pending.");
  ImGui::Separator();
  ImGui::TextUnformatted("Integrated read-only rendering capture");
  ImGui::Text("Stored shader bytes: %zu | Captured passes: %u / 160",bytesStored,captures);
@@ -244,6 +262,11 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);
  p=100;reshade::get_config_value(nullptr,section,"AOIntensity",p);ao=std::clamp(p,0,200);
  p=100;reshade::get_config_value(nullptr,section,"BloomIntensity",p);bloom=std::clamp(p,0,300);
+ bool bv=false;reshade::get_config_value(nullptr,section,"VMB",bv);blurEnabled=bv;
+ p=50;reshade::get_config_value(nullptr,section,"Shutter",p);shutter=std::clamp(p,0,200);
+ p=50;reshade::get_config_value(nullptr,section,"Rejection",p);rejection=std::clamp(p,0,100);
+ p=0;reshade::get_config_value(nullptr,section,"Silhouette",p);silhouette=std::clamp(p,0,100);
+ p=0;reshade::get_config_value(nullptr,section,"BrightTrails",p);trails=std::clamp(p,0,100);
  reshade::register_event<Event::destroy_device>(DestroyDevice);
  reshade::register_event<Event::init_pipeline>(InitPipeline);reshade::register_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::register_event<Event::draw>(Draw);reshade::register_event<Event::draw_indexed>(DrawIndexed);reshade::register_event<Event::dispatch>(Dispatch);
@@ -254,5 +277,5 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
  reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::unregister_event<Event::destroy_device>(DestroyDevice);
- shaders.clear();seen.clear();nativeTargets.clear();postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
+ shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();blurState=PaybackBlur::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
