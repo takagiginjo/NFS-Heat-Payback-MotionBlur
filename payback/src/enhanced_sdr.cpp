@@ -1,0 +1,258 @@
+// Read-only native post-processing probe. No shader or buffer modifications.
+#include <windows.h>
+#include <bcrypt.h>
+#include "../../enhanced/src/HeatPostFX.h"
+#include <d3d11_1.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cwchar>
+#include <cstring>
+#include <imgui.h>
+#include <include/reshade.hpp>
+using namespace reshade::api;
+using Event=reshade::addon_event;
+using Microsoft::WRL::ComPtr;
+namespace {
+struct Shader{std::vector<unsigned char> bytes;uint32_t crc=0;bool cs=false;};
+std::mutex lock;
+std::unordered_map<uint64_t,Shader> shaders;
+std::unordered_set<uint64_t> seen;
+size_t bytesStored=0;
+// Reuse only the exact Heat shader identities verified against the user's
+// original capture. No RenoDX shader, swapchain or resource-format hooks.
+constexpr char section[]="NFSPaybackEnhanced";
+constexpr char grainHash[]="6a05f85f0a95fc9d66f82bba02e121376342da4f8d6a3e60c8cde4236fadb394";
+constexpr char sharpHash[]="7fe6a999adba33b288fee8a16285266d4b08fc8963ac026430afb418c9c3d837";
+constexpr char aoHash[]="46f64066a459c7f8791ef1b3fa6b7adf5dc536e95e8608e3e349c66935566f03";
+std::unordered_map<uint64_t,HeatPostFX::Kind> nativeTargets;
+std::atomic<bool> enabled{false},fault{false};
+std::atomic<int> grain{0},sharp{0},ao{100},radius{100};
+std::atomic<unsigned> matches[3]{},applied[3]{},skipped{0};
+HeatPostFX::Patch postFX;
+std::string sha256(const void* data,size_t size){
+ if(!data||size>0xffffffffull)return {};
+ BCRYPT_ALG_HANDLE a=nullptr;BCRYPT_HASH_HANDLE h=nullptr;UCHAR result[32]{};
+ std::string out;
+ if(BCryptOpenAlgorithmProvider(&a,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return {};
+ DWORD bytes=0,ret=0;
+ if(BCryptGetProperty(a,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&bytes),sizeof(bytes),&ret,0)>=0){
+  std::vector<UCHAR> storage(bytes);
+  if(BCryptCreateHash(a,&h,storage.data(),bytes,nullptr,0,0)>=0){
+   if(BCryptHashData(h,static_cast<PUCHAR>(const_cast<void*>(data)),static_cast<ULONG>(size),0)>=0&&BCryptFinishHash(h,result,32,0)>=0){
+    const char hex[]="0123456789abcdef";for(auto x:result){out+=hex[x>>4];out+=hex[x&15];}
+   }BCryptDestroyHash(h);
+  }
+ }BCryptCloseAlgorithmProvider(a,0);return out;
+}
+void log(const std::string& s){reshade::log::message(reshade::log::level::info,s.c_str());}
+constexpr size_t budget=128ull*1024*1024;
+std::filesystem::path root,folder;
+ULONGLONG begin=0,end=0;
+unsigned captures=0,serial=0;
+thread_local bool inside=false;
+struct Guard{Guard(){inside=true;}~Guard(){inside=false;}};
+uint32_t crc32(const void* data,size_t n){uint32_t c=~0u;auto p=static_cast<const unsigned char*>(data);for(size_t i=0;i<n;i++){c^=p[i];for(int j=0;j<8;j++)c=(c>>1)^(0xEDB88320u&(0u-(c&1u)));}return ~c;}
+void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject* objs,pipeline p){
+ if(inside||d->get_api()!=device_api::d3d11)return;
+ std::scoped_lock g(lock);
+ for(uint32_t i=0;i<n;i++){
+  bool cs=objs[i].type==pipeline_subobject_type::compute_shader;
+  if(!cs&&objs[i].type!=pipeline_subobject_type::pixel_shader)continue;
+  if(objs[i].count!=1||!objs[i].data)continue;
+  const auto& s=*static_cast<const shader_desc*>(objs[i].data);
+  if(!s.code||!s.code_size||s.code_size>1024*1024||bytesStored+s.code_size>budget)continue;
+  if(shaders.count(p.handle))continue;
+  if((!cs&&s.code_size==3640)||(cs&&(s.code_size==11556||s.code_size==15092))){
+   auto hash=sha256(s.code,s.code_size);
+   int k=hash==grainHash?0:hash==sharpHash?1:hash==aoHash?2:-1;
+   if(k>=0){nativeTargets.emplace(p.handle,static_cast<HeatPostFX::Kind>(k));log("[PaybackSDR] Exact shared shader detected, kind="+std::to_string(k));}
+  }
+  Shader sh;auto b=static_cast<const unsigned char*>(s.code);sh.bytes.assign(b,b+s.code_size);sh.crc=crc32(b,s.code_size);sh.cs=cs;
+  bytesStored+=sh.bytes.size();shaders.emplace(p.handle,std::move(sh));
+ }
+}
+void DestroyPipeline(device*,pipeline p){std::scoped_lock g(lock);nativeTargets.erase(p.handle);auto i=shaders.find(p.handle);if(i!=shaders.end()){bytesStored-=i->second.bytes.size();shaders.erase(i);}}
+void tex(std::ostream& out,ID3D11View* view){
+ if(!view){out<<" none";return;}
+ ComPtr<ID3D11ShaderResourceView> srv;ComPtr<ID3D11UnorderedAccessView> uav;ComPtr<ID3D11RenderTargetView> rtv;
+ if(SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&srv)))){D3D11_SHADER_RESOURCE_VIEW_DESC d{};srv->GetDesc(&d);out<<" viewfmt="<<d.Format;}
+ else if(SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&uav)))){D3D11_UNORDERED_ACCESS_VIEW_DESC d{};uav->GetDesc(&d);out<<" viewfmt="<<d.Format;}
+ else if(SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&rtv)))){D3D11_RENDER_TARGET_VIEW_DESC d{};rtv->GetDesc(&d);out<<" viewfmt="<<d.Format;}
+ ComPtr<ID3D11Resource> r;view->GetResource(&r);out<<" resource="<<r.Get();ComPtr<ID3D11Texture2D> t;
+ if(SUCCEEDED(r.As(&t))){D3D11_TEXTURE2D_DESC d{};t->GetDesc(&d);out<<" "<<d.Width<<"x"<<d.Height<<" fmt="<<d.Format<<" mips="<<d.MipLevels<<" array="<<d.ArraySize;}
+ else out<<" non-2D";
+}
+void capture(command_list* cmd,bool cs,uint32_t a,uint32_t b,uint32_t z){
+ if(inside||cmd->get_device()->get_api()!=device_api::d3d11)return;
+ std::scoped_lock g(lock);
+ auto now=GetTickCount64();if(!begin||now<begin||now>end||captures>=160)return;
+ auto* c=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+ if(!c||c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
+ uint64_t handle=0;
+ if(cs){ComPtr<ID3D11ComputeShader> s;c->CSGetShader(&s,nullptr,nullptr);handle=reinterpret_cast<uint64_t>(s.Get());}
+ else{ComPtr<ID3D11PixelShader> s;c->PSGetShader(&s,nullptr,nullptr);handle=reinterpret_cast<uint64_t>(s.Get());}
+ auto it=shaders.find(handle);if(it==shaders.end()||it->second.cs!=cs)return;
+ const auto& sh=it->second;
+ uint64_t key=(uint64_t(sh.crc)<<32)|(uint64_t(sh.bytes.size())<<1)|uint64_t(cs);
+ if(!seen.insert(key).second)return;
+ Guard guard;
+ try {
+  char name[100];snprintf(name,sizeof(name),"%s_%08X_%zu",cs?"CS":"PS",sh.crc,sh.bytes.size());
+  auto stem=folder/name;
+  std::ofstream bytecode(stem.string()+".cso",std::ios::binary);bytecode.write(reinterpret_cast<const char*>(sh.bytes.data()),sh.bytes.size());
+  ComPtr<ID3DBlob> asmBlob;if(SUCCEEDED(D3DDisassemble(sh.bytes.data(),sh.bytes.size(),0,nullptr,&asmBlob))){
+   std::ofstream f(stem.string()+".asm",std::ios::binary);f.write(static_cast<const char*>(asmBlob->GetBufferPointer()),asmBlob->GetBufferSize());
+  }
+  std::ofstream meta(stem.string()+".txt");meta<<"stage="<<(cs?"CS":"PS")<<" work="<<a<<","<<b<<","<<z<<"\n";
+  UINT viewportCount=1;D3D11_VIEWPORT vp{};c->RSGetViewports(&viewportCount,&vp);if(viewportCount)meta<<"viewport="<<vp.Width<<"x"<<vp.Height<<"\n";
+  if(sh.crc==0x55409C98||sh.crc==0xAF5BCF70||sh.crc==0x12B6F754||sh.crc==0x2C028EF1||sh.crc==0x17C5D9E4)meta<<"Heat candidate CRC match (verify bytes and bindings before patching)\n";
+  if(cs){for(UINT i=0;i<8;++i){ComPtr<ID3D11UnorderedAccessView> v;c->CSGetUnorderedAccessViews(i,1,&v);if(v){meta<<"u"<<i;tex(meta,v.Get());meta<<"\n";}}}
+  else{ComPtr<ID3D11RenderTargetView> v;c->OMGetRenderTargets(1,&v,nullptr);meta<<"rt0";tex(meta,v.Get());meta<<"\n";}
+  for(UINT i=0;i<32;++i){ComPtr<ID3D11ShaderResourceView> v;if(cs)c->CSGetShaderResources(i,1,&v);else c->PSGetShaderResources(i,1,&v);if(v){meta<<"t"<<i;tex(meta,v.Get());meta<<"\n";}}
+  ComPtr<ID3D11Device> dev;c->GetDevice(&dev);
+  ComPtr<ID3D11DeviceContext1> c1;c->QueryInterface(IID_PPV_ARGS(&c1));
+  for(UINT i=0;i<14;++i){
+   ComPtr<ID3D11Buffer> cb;UINT first=0,count=0;
+   if(c1){if(cs)c1->CSGetConstantBuffers1(i,1,&cb,&first,&count);else c1->PSGetConstantBuffers1(i,1,&cb,&first,&count);}
+   else{if(cs)c->CSGetConstantBuffers(i,1,&cb);else c->PSGetConstantBuffers(i,1,&cb);}
+   if(!cb)continue;
+   D3D11_BUFFER_DESC d{};cb->GetDesc(&d);
+   meta<<"b"<<i<<" bytes="<<d.ByteWidth<<" first16="<<first<<" count16="<<count<<"\n";
+   // D3D11.1 Frostbite binds subranges of 1 MiB ring buffers.
+   // Capture only the active window, not the entire allocation.
+   uint64_t offset=uint64_t(first)*16, length=count?uint64_t(count)*16:d.ByteWidth;
+   if(!length||length>65536||offset+length>d.ByteWidth)continue;
+   D3D11_BUFFER_DESC sd{};sd.ByteWidth=static_cast<UINT>(length);sd.Usage=D3D11_USAGE_STAGING;sd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+   ComPtr<ID3D11Buffer> staging;if(FAILED(dev->CreateBuffer(&sd,nullptr,&staging)))continue;
+   if(offset==0&&length==d.ByteWidth)c->CopyResource(staging.Get(),cb.Get());
+   else{D3D11_BOX box{};box.left=static_cast<UINT>(offset);box.right=static_cast<UINT>(offset+length);box.bottom=box.back=1;c->CopySubresourceRegion(staging.Get(),0,0,0,0,cb.Get(),0,&box);}
+   D3D11_MAPPED_SUBRESOURCE m{};
+   if(FAILED(c->Map(staging.Get(),0,D3D11_MAP_READ,0,&m)))continue;
+   std::vector<unsigned char> data(static_cast<size_t>(length));memcpy(data.data(),m.pData,data.size());c->Unmap(staging.Get(),0);
+   std::ofstream raw(stem.string()+"_b"+std::to_string(i)+".bin",std::ios::binary);raw.write(reinterpret_cast<const char*>(data.data()),data.size());
+  }
+  ++captures;
+ }catch(...){end=0;reshade::log::message(reshade::log::level::warning,"[PaybackProbe] Capture stopped on exception.");}
+}
+template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue){
+ if(inside||cmd->get_device()->get_api()!=device_api::d3d11)return false;
+ auto* c=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+ if(!c||c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
+ uint64_t h=0;
+ if(cs){ComPtr<ID3D11ComputeShader> sh;c->CSGetShader(&sh,nullptr,nullptr);h=reinterpret_cast<uint64_t>(sh.Get());}
+ else{ComPtr<ID3D11PixelShader> sh;c->PSGetShader(&sh,nullptr,nullptr);h=reinterpret_cast<uint64_t>(sh.Get());}
+ HeatPostFX::Kind kind;
+ {std::scoped_lock g(lock);auto i=nativeTargets.find(h);if(i==nativeTargets.end())return false;kind=i->second;}
+ unsigned k=static_cast<unsigned>(kind);if((k==0)==cs)return false;
+ ++matches[k];
+ if(!enabled||fault)return false;
+ int p=k==0?grain.load():k==1?sharp.load():ao.load(),r=k==2?radius.load():100;
+ if(p==100&&r==100)return false;
+ Guard guard;
+ try{
+  // For the original shared tonemap, only allow the captured 10-bit SDR output
+  // and the LUT-based path's texture bindings. Never change output formats.
+  if(k==0){
+   ComPtr<ID3D11RenderTargetView> rt;c->OMGetRenderTargets(1,&rt,nullptr);
+   if(!rt){++skipped;return false;}
+   D3D11_RENDER_TARGET_VIEW_DESC rd{};rt->GetDesc(&rd);
+   if(rd.Format!=DXGI_FORMAT_R10G10B10A2_UNORM){++skipped;return false;}
+   ComPtr<ID3D11ShaderResourceView> lut;c->PSGetShaderResources(1,1,&lut);
+   if(!lut){++skipped;return false;}
+   D3D11_SHADER_RESOURCE_VIEW_DESC ld{};lut->GetDesc(&ld);
+   if(ld.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE3D){++skipped;return false;}
+  }
+  bool ok=postFX.apply(c,kind,p,[&]{issue(c);},r);
+  if(ok){if(++applied[k]==1)log("[PaybackSDR] Native override applied, kind="+std::to_string(k));}
+  else ++skipped;
+  return ok;
+ }catch(const std::exception& e){fault=true;log(std::string("[PaybackSDR] Overrides suspended: ")+e.what());}
+ catch(...){fault=true;log("[PaybackSDR] Overrides suspended: unknown exception");}
+ return false;
+}
+bool Draw(command_list* c,uint32_t v,uint32_t n,uint32_t first,uint32_t fi){
+ if(inside||v<3||v>6||n!=1)return false;
+ capture(c,false,v,n,0);
+ return Override(c,false,[&](ID3D11DeviceContext* ctx){ctx->DrawInstanced(v,n,first,fi);});
+}
+bool DrawIndexed(command_list* c,uint32_t v,uint32_t n,uint32_t first,int32_t base,uint32_t fi){
+ if(inside||v<3||v>6||n!=1)return false;
+ capture(c,false,v,n,1);
+ return Override(c,false,[&](ID3D11DeviceContext* ctx){ctx->DrawIndexedInstanced(v,n,first,base,fi);});
+}
+bool Dispatch(command_list* c,uint32_t x,uint32_t y,uint32_t z){
+ if(inside||x<4||y<4||z!=1)return false;
+ capture(c,true,x,y,z);
+ return Override(c,true,[&](ID3D11DeviceContext* ctx){ctx->Dispatch(x,y,z);});
+}
+void DestroyDevice(device* d){
+ if(d->get_api()==device_api::d3d11&&postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=HeatPostFX::Patch{};
+}
+void Overlay(effect_runtime*){
+ std::scoped_lock g(lock);
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.1");
+ ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
+ bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
+ auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
+  int p=value.load();ImGui::BeginDisabled(matches[k].load()==0);
+  if(ImGui::SliderInt(label,&p,lo,hi,"%d%%")){value=p;reshade::set_config_value(nullptr,section,key,p);}
+  ImGui::EndDisabled();
+ };
+ slider("Film grain","FilmGrain",grain,0,100,0);
+ slider("Post-TAA sharpening","StockSharpening",sharp,0,200,1);
+ slider("AO intensity (experimental)","AOIntensity",ao,0,200,2);
+ slider("AO sample radius (experimental)","AORadius",radius,50,150,2);
+ ImGui::Text("Matched draws: grain %u | TAA %u | AO %u",matches[0].load(),matches[1].load(),matches[2].load());
+ ImGui::Text("Patched draws: grain %u | TAA %u | AO %u",applied[0].load(),applied[1].load(),applied[2].load());
+ ImGui::Text("Skipped overrides: %u",skipped.load());
+ if(fault)ImGui::TextUnformatted("Native override error: restart, see ReShade.log.");
+ ImGui::TextUnformatted("Unmatched shaders stay stock; controls remain disabled.");
+ ImGui::Separator();
+ ImGui::TextUnformatted("Bloom / Rockport / VMB / DLAA / FOV: mapping pending.");
+ ImGui::Separator();
+ ImGui::TextUnformatted("Integrated read-only rendering capture");
+ ImGui::Text("Stored shader bytes: %zu | Captured passes: %u / 160",bytesStored,captures);
+ ImGui::TextUnformatted("Close overlay after starting. Brief stutter is expected.");
+ if(ImGui::Button("Capture next scene (1 sec delay)")){
+  try{folder=root/(std::to_string(GetCurrentProcessId())+"-"+std::to_string(++serial));std::filesystem::create_directories(folder);seen.clear();captures=0;begin=GetTickCount64()+1000;end=begin+8000;}
+  catch(...){begin=end=0;}
+ }
+ if(ImGui::Button("Stop capture"))begin=end=0;
+ ImGui::TextUnformatted("Output: PaybackRenderTrace folder beside game EXE.");
+ ImGui::TextUnformatted("Capture is read-only; disable overrides for baseline.");
+}
+}
+extern "C" __declspec(dllexport) const char* NAME="NFS Payback Enhanced SDR";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="Stock SDR native controls with exact shader matching and integrated render probe.";
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_module){
+ if(!reshade::register_addon(addon,reshade_module))return false;
+ wchar_t exe[32768]{};GetModuleFileNameW(nullptr,exe,32768);const wchar_t* b=wcsrchr(exe,L'\\');b=b?b+1:exe;
+ if(_wcsicmp(b,L"NeedForSpeedPayback.exe")!=0){reshade::unregister_addon(addon,reshade_module);return false;}
+ root=std::filesystem::path(exe).parent_path()/L"PaybackRenderTrace";
+ bool v=false;reshade::get_config_value(nullptr,section,"Enabled",v);enabled=v;
+ int p=0;reshade::get_config_value(nullptr,section,"FilmGrain",p);grain=std::clamp(p,0,100);
+ p=0;reshade::get_config_value(nullptr,section,"StockSharpening",p);sharp=std::clamp(p,0,200);
+ p=100;reshade::get_config_value(nullptr,section,"AOIntensity",p);ao=std::clamp(p,0,200);
+ p=100;reshade::get_config_value(nullptr,section,"AORadius",p);radius=std::clamp(p,50,150);
+ reshade::register_event<Event::destroy_device>(DestroyDevice);
+ reshade::register_event<Event::init_pipeline>(InitPipeline);reshade::register_event<Event::destroy_pipeline>(DestroyPipeline);
+ reshade::register_event<Event::draw>(Draw);reshade::register_event<Event::draw_indexed>(DrawIndexed);reshade::register_event<Event::dispatch>(Dispatch);
+ reshade::register_overlay("NFS Payback Enhanced SDR",Overlay);return true;
+}
+extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){
+ reshade::unregister_overlay("NFS Payback Enhanced SDR",Overlay);
+ reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
+ reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
+ reshade::unregister_event<Event::destroy_device>(DestroyDevice);
+ shaders.clear();seen.clear();nativeTargets.clear();postFX=HeatPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
+}
