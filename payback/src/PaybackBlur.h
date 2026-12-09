@@ -49,7 +49,7 @@ struct State{
   const float v[8]={float(shutter)*2.0f,100.0f,32.0f,float(reject),1.0f,float(silhouette),float(trails),0.0f};
   c->UpdateSubresource(controls.Get(),0,nullptr,v,0,0);
   c->PSSetShader(shader.Get(),nullptr,0);c->PSSetConstantBuffers(13,1,controls.GetAddressOf());
-  issue();return true;
+  issue(ctx);return true;
  }
 };
 }
