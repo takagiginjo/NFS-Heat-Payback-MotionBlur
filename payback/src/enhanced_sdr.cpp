@@ -3,6 +3,7 @@
 #include <bcrypt.h>
 #include "PaybackPostFX.h"
 #include "PaybackBlur.h"
+#include "PaybackRockport.h"
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -41,6 +42,10 @@ std::atomic<int> grain{0},sharp{0},ao{100},bloom{100};
 std::atomic<unsigned> matches[3]{},applied[3]{},skipped{0};
 PaybackPostFX::Patch postFX;
 PaybackBlur::State blurState;
+PaybackRockport::State rockportState;
+std::atomic<bool> rockportEnabled{false},rockportFault{false};
+std::atomic<int> rockport{100},contrast{112},saturation{88},vibrancy{92},temperature{-10},shadowTint{18},highlightWarmth{8},crush{10},vignette{12};
+std::atomic<unsigned> rockportApplied{0},rockportSkipped{0};
 std::unordered_set<uint64_t> blurTargets;
 std::atomic<bool> blurEnabled{false},blurFault{false};
 std::atomic<int> shutter{50},rejection{50},silhouette{0},trails{0};
@@ -164,10 +169,13 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue){
  if(isBlur){++blurMatches;if(!blurEnabled||blurFault)return false;Guard guard;try{bool ok=blurState.apply(c,shutter.load(),rejection.load(),silhouette.load(),trails.load(),issue);if(ok){if(++blurApplied==1)log("[PaybackVMB] Vector blur applied.");}else ++blurSkipped;return ok;}catch(...){blurFault=true;log("[PaybackVMB] Disabled after exception.");return false;}}
  unsigned k=static_cast<unsigned>(kind);if((k==0)==cs)return false;
  ++matches[k];
- if(!enabled||fault)return false;
- int p=k==0?grain.load():k==1?sharp.load():ao.load(),b=k==0?bloom.load():100;
- if(p==100&&b==100)return false;
+ bool native=enabled&&!fault;
+ bool grade=k==0&&rockportEnabled&&!rockportFault&&rockport.load()>0;
+ int p=native?(k==0?grain.load():k==1?sharp.load():ao.load()):100,b=native&&k==0?bloom.load():100;
+ if(p==100&&b==100&&!grade)return false;
  Guard guard;
+ bool issued=false;
+ auto original=[&]{issue(c);issued=true;};
  try{
   // For the original shared tonemap, only allow the captured 10-bit SDR output
   // and the LUT-based path's texture bindings. Never change output formats.
@@ -181,13 +189,23 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue){
    D3D11_SHADER_RESOURCE_VIEW_DESC ld{};lut->GetDesc(&ld);
    if(ld.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE3D){++skipped;return false;}
   }
-  bool ok=postFX.apply(c,kind,p,[&]{issue(c);},100,b);
-  if(ok){if(++applied[k]==1)log("[PaybackSDR] Native override applied, kind="+std::to_string(k));}
-  else ++skipped;
-  return ok;
+  if(p!=100||b!=100){
+   bool ok=postFX.apply(c,kind,p,original,100,b);
+   if(ok){if(++applied[k]==1)log("[PaybackSDR] Native override applied, kind="+std::to_string(k));}
+   else ++skipped;
+  }
+  if(grade){
+   if(!issued)original();
+   try{
+    PaybackRockport::Params params{rockport.load()/100.f,contrast.load()/100.f,saturation.load()/100.f,vibrancy.load()/100.f,temperature.load()/100.f,shadowTint.load()/100.f,highlightWarmth.load()/100.f,crush.load()/100.f,vignette.load()/100.f,{0,0,0}};
+    if(rockportState.apply(c,params)){if(++rockportApplied==1)log("[PaybackRockport] Native SDR grade applied before final UI composite.");}
+    else if(++rockportSkipped==1)log("[PaybackRockport] Skipped: unsupported scene target or resource creation.");
+   }catch(...){rockportFault=true;log("[PaybackRockport] Suspended after exception.");}
+  }
+  return issued;
  }catch(const std::exception& e){fault=true;log(std::string("[PaybackSDR] Overrides suspended: ")+e.what());}
  catch(...){fault=true;log("[PaybackSDR] Overrides suspended: unknown exception");}
- return false;
+ return issued;
 }
 bool Draw(command_list* c,uint32_t v,uint32_t n,uint32_t first,uint32_t fi){
  if(inside||v<3||v>6||n!=1)return false;
@@ -208,10 +226,11 @@ void DestroyDevice(device* d){
  if(d->get_api()!=device_api::d3d11)return;
  if(postFX.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))postFX=PaybackPostFX::Patch{};
  if(blurState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))blurState=PaybackBlur::State{};
+ if(rockportState.device.Get()==reinterpret_cast<ID3D11Device*>(d->get_native()))rockportState=PaybackRockport::State{};
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
- ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.2");
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.3");
  ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
  bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
@@ -236,7 +255,29 @@ void Overlay(effect_runtime*){
  bs("Depth / motion rejection","Rejection",rejection,100);bs("Silhouette protection","Silhouette",silhouette,100);bs("Bright trail rejection","BrightTrails",trails,100);
  ImGui::Text("VMB matched %u | applied %u | skipped %u",blurMatches.load(),blurApplied.load(),blurSkipped.load());
  if(blurFault)ImGui::TextUnformatted("VMB suspended after error; restart.");
- ImGui::TextUnformatted("Clarity / Rockport / DLAA / FOV: mapping pending.");
+ ImGui::Separator();
+ ImGui::TextUnformatted("Rockport atmosphere (native SDR scene)");
+ bool rv=rockportEnabled.load();if(ImGui::Checkbox("Enable Rockport atmosphere",&rv)){rockportEnabled=rv;reshade::set_config_value(nullptr,section,"RockportEnabled",rv);}
+ auto rs=[&](const char* label,const char* key,std::atomic<int>& val,int lo,int hi){int p=val.load();if(ImGui::SliderInt(label,&p,lo,hi,"%d%%")){val=p;reshade::set_config_value(nullptr,section,key,p);}};
+ rs("Rockport intensity","RockportIntensity",rockport,0,200);
+ rs("Contrast","Contrast",contrast,50,150);
+ rs("Saturation","Saturation",saturation,0,200);
+ rs("Vibrancy","Vibrancy",vibrancy,0,200);
+ rs("Color temperature","Temperature",temperature,-100,100);
+ rs("Shadow tint","ShadowTint",shadowTint,0,100);
+ rs("Highlight warmth","HighlightWarmth",highlightWarmth,0,100);
+ rs("Black crush","BlackCrush",crush,0,100);
+ rs("Vignette","Vignette",vignette,0,100);
+ if(ImGui::Button("Apply Rockport recommended preset")){
+  auto set=[&](const char* key,std::atomic<int>& v,int p){v=p;reshade::set_config_value(nullptr,section,key,p);};
+  rockportEnabled=true;enabled=true;reshade::set_config_value(nullptr,section,"RockportEnabled",true);reshade::set_config_value(nullptr,section,"Enabled",true);
+  set("RockportIntensity",rockport,100);set("Contrast",contrast,112);set("Saturation",saturation,88);set("Vibrancy",vibrancy,92);
+  set("Temperature",temperature,-10);set("ShadowTint",shadowTint,18);set("HighlightWarmth",highlightWarmth,8);set("BlackCrush",crush,10);set("Vignette",vignette,12);
+  set("BloomIntensity",bloom,135);set("AOIntensity",ao,140);set("FilmGrain",grain,0);set("StockSharpening",sharp,0);
+ }
+ ImGui::Text("Rockport applied %u | skipped %u",rockportApplied.load(),rockportSkipped.load());
+ if(rockportFault)ImGui::TextUnformatted("Rockport suspended after error; restart.");
+ ImGui::TextUnformatted("Clarity / DLAA / FOV: mapping pending.");
  ImGui::Separator();
  ImGui::TextUnformatted("Integrated read-only rendering capture");
  ImGui::Text("Stored shader bytes: %zu | Captured passes: %u / 160",bytesStored,captures);
@@ -267,6 +308,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  p=50;reshade::get_config_value(nullptr,section,"Rejection",p);rejection=std::clamp(p,0,100);
  p=0;reshade::get_config_value(nullptr,section,"Silhouette",p);silhouette=std::clamp(p,0,100);
  p=0;reshade::get_config_value(nullptr,section,"BrightTrails",p);trails=std::clamp(p,0,100);
+ bool rv=false;reshade::get_config_value(nullptr,section,"RockportEnabled",rv);rockportEnabled=rv;
+ auto read=[&](const char* key,std::atomic<int>& v,int def,int lo,int hi){int n=def;reshade::get_config_value(nullptr,section,key,n);v=std::clamp(n,lo,hi);};
+ read("RockportIntensity",rockport,100,0,200);read("Contrast",contrast,112,50,150);read("Saturation",saturation,88,0,200);read("Vibrancy",vibrancy,92,0,200);
+ read("Temperature",temperature,-10,-100,100);read("ShadowTint",shadowTint,18,0,100);read("HighlightWarmth",highlightWarmth,8,0,100);read("BlackCrush",crush,10,0,100);read("Vignette",vignette,12,0,100);
  reshade::register_event<Event::destroy_device>(DestroyDevice);
  reshade::register_event<Event::init_pipeline>(InitPipeline);reshade::register_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::register_event<Event::draw>(Draw);reshade::register_event<Event::draw_indexed>(DrawIndexed);reshade::register_event<Event::dispatch>(Dispatch);
@@ -277,5 +322,5 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
  reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::unregister_event<Event::destroy_device>(DestroyDevice);
- shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();blurState=PaybackBlur::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
+ shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();blurState=PaybackBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
