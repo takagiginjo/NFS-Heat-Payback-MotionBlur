@@ -46,6 +46,6 @@ jobs:
           Copy-Item payback/README.md,enhanced/LICENSE-upstream.txt dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSPayback-Enhanced-SDR-alpha-0.6
+          name: NFSPayback-Enhanced-SDR-alpha-0.7
           path: dist/
           if-no-files-found: error
