@@ -31,7 +31,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 struct Shader{std::vector<unsigned char> bytes;uint32_t crc=0;bool cs=false;};
 std::mutex lock;
-std::unordered_map<uint64_t,Shader> shaders;
+std::unordered_map<uint64_t,Shader> shaders,vertexShaders;
+size_t vertexBytes=0;
 std::unordered_set<uint64_t> seen;
 size_t bytesStored=0;
 // Exact Payback shader identities from the user's native capture.
@@ -89,6 +90,12 @@ ComPtr<ID3D11Buffer> cameraReadback;
 ComPtr<ID3D11Device> cameraDevice;
 std::atomic<float> cameraFov{0};
 std::atomic<int> cameraTag{0};
+std::atomic<ULONGLONG> geometryBegin{0},geometryEnd{0};
+std::atomic<unsigned> geometryCaptured{0};
+std::filesystem::path geometryPath;
+std::unordered_map<uint32_t,ULONGLONG> geometrySeen;
+std::unordered_map<uint32_t,unsigned> geometryCount;
+ULONGLONG geometryLast=0;
 
 thread_local bool inside=false;
 struct Guard{Guard(){inside=true;}~Guard(){inside=false;}};
@@ -97,6 +104,13 @@ void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject*
  if(inside||d->get_api()!=device_api::d3d11)return;
  std::scoped_lock g(lock);
  for(uint32_t i=0;i<n;i++){
+  if(objs[i].type==pipeline_subobject_type::vertex_shader){
+   if(objs[i].count!=1||!objs[i].data||vertexShaders.count(p.handle))continue;
+   const auto& v=*static_cast<const shader_desc*>(objs[i].data);
+   if(!v.code||!v.code_size||v.code_size>1024*1024||vertexBytes+v.code_size>64ull*1024*1024)continue;
+   Shader sh;auto b=static_cast<const unsigned char*>(v.code);sh.bytes.assign(b,b+v.code_size);sh.crc=crc32(b,v.code_size);
+   vertexBytes+=sh.bytes.size();vertexShaders.emplace(p.handle,std::move(sh));continue;
+  }
   bool cs=objs[i].type==pipeline_subobject_type::compute_shader;
   if(!cs&&objs[i].type!=pipeline_subobject_type::pixel_shader)continue;
   if(objs[i].count!=1||!objs[i].data)continue;
@@ -114,7 +128,7 @@ void InitPipeline(device* d,pipeline_layout,uint32_t n,const pipeline_subobject*
   bytesStored+=sh.bytes.size();shaders.emplace(p.handle,std::move(sh));
  }
 }
-void DestroyPipeline(device*,pipeline p){std::scoped_lock g(lock);nativeTargets.erase(p.handle);blurTargets.erase(p.handle);compositeTargets.erase(p.handle);auto i=shaders.find(p.handle);if(i!=shaders.end()){bytesStored-=i->second.bytes.size();shaders.erase(i);}}
+void DestroyPipeline(device*,pipeline p){std::scoped_lock g(lock);auto vi=vertexShaders.find(p.handle);if(vi!=vertexShaders.end()){vertexBytes-=vi->second.bytes.size();vertexShaders.erase(vi);}nativeTargets.erase(p.handle);blurTargets.erase(p.handle);compositeTargets.erase(p.handle);auto i=shaders.find(p.handle);if(i!=shaders.end()){bytesStored-=i->second.bytes.size();shaders.erase(i);}}
 void tex(std::ostream& out,ID3D11View* view){
  if(!view){out<<" none";return;}
  ComPtr<ID3D11ShaderResourceView> srv;ComPtr<ID3D11UnorderedAccessView> uav;ComPtr<ID3D11RenderTargetView> rtv;
@@ -311,12 +325,67 @@ template<class Issue> bool Override(command_list* cmd,bool cs,Issue issue,uint32
  catch(...){fault=true;log("[PaybackSDR] Overrides suspended: unknown exception");}
  return issued;
 }
+// Separate bounded geometry trace: capture actual indexed scene VS and
+// active constant-buffer windows, including potential previous-frame matrices.
+// Read-only; do not substitute a TAA projection for a geometry camera.
+void GeometryProbe(command_list* cmd,UINT indices){
+ if(inside||indices<96||geometryCaptured.load()>=16)return;
+ auto now=GetTickCount64(),start=geometryBegin.load();
+ if(!start||now<start||now>geometryEnd.load()||cmd->get_device()->get_api()!=device_api::d3d11)return;
+ auto* ctx=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+ if(!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
+ std::scoped_lock g(lock);
+ if(now-geometryLast<160||geometryCaptured.load()>=16)return;
+ ComPtr<ID3D11DeviceContext1> c;if(FAILED(ctx->QueryInterface(IID_PPV_ARGS(&c))))return;
+ ComPtr<ID3D11VertexShader> vs;c->VSGetShader(&vs,nullptr,nullptr);
+ auto it=vertexShaders.find(reinterpret_cast<uint64_t>(vs.Get()));if(it==vertexShaders.end())return;
+ const auto& sh=it->second;
+ auto old=geometrySeen.find(sh.crc);
+ if(geometryCount[sh.crc]>=2||(old!=geometrySeen.end()&&now-old->second<1800))return;
+ ComPtr<ID3D11RenderTargetView> rt;c->OMGetRenderTargets(1,&rt,nullptr);
+ ComPtr<ID3D11DepthStencilView> ds;c->OMGetRenderTargets(0,nullptr,&ds);
+ if(!rt||!ds)return;
+ ComPtr<ID3D11Resource> rr,dr;rt->GetResource(&rr);ds->GetResource(&dr);
+ ComPtr<ID3D11Texture2D> rtex,dtex;if(FAILED(rr.As(&rtex))||FAILED(dr.As(&dtex)))return;
+ D3D11_TEXTURE2D_DESC td{},dd{};rtex->GetDesc(&td);dtex->GetDesc(&dd);
+ D3D11_VIEWPORT vp{};UINT n=1;c->RSGetViewports(&n,&vp);
+ if(n!=1||vp.Width<640||vp.Height<360||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width!=float(td.Width)||vp.Height!=float(td.Height)||dd.Width!=td.Width||dd.Height!=td.Height)return;
+ geometryLast=now;geometrySeen[sh.crc]=now;++geometryCount[sh.crc];
+ Guard guard;
+ try{
+  char name[96];snprintf(name,sizeof(name),"VS_%08X_%zu_%u",sh.crc,sh.bytes.size(),geometryCount[sh.crc]);
+  auto stem=geometryPath/name;
+  std::ofstream bytecode(stem.string()+".cso",std::ios::binary);bytecode.write(reinterpret_cast<const char*>(sh.bytes.data()),sh.bytes.size());
+  ComPtr<ID3DBlob> dis;if(SUCCEEDED(D3DDisassemble(sh.bytes.data(),sh.bytes.size(),0,nullptr,&dis))){
+   std::ofstream f(stem.string()+".asm",std::ios::binary);f.write(reinterpret_cast<const char*>(dis->GetBufferPointer()),dis->GetBufferSize());
+  }
+  std::ofstream meta(stem.string()+".txt");meta<<"ms="<<now-start<<" indices="<<indices<<" viewport="<<vp.Width<<"x"<<vp.Height<<" rtFmt="<<td.Format<<" depthFmt="<<dd.Format<<"\n";
+  ComPtr<ID3D11Device> dev;c->GetDevice(&dev);
+  for(UINT i=0;i<14;i++){
+   ComPtr<ID3D11Buffer> cb;UINT first=0,count=0;c->VSGetConstantBuffers1(i,1,&cb,&first,&count);if(!cb)continue;
+   D3D11_BUFFER_DESC bd{};cb->GetDesc(&bd);uint64_t off=uint64_t(first)*16;
+   if(off>=bd.ByteWidth)continue;
+   uint64_t len=count?std::min(uint64_t(count)*16,uint64_t(bd.ByteWidth)-off):uint64_t(bd.ByteWidth)-off;
+   meta<<"b"<<i<<" bytes="<<bd.ByteWidth<<" first16="<<first<<" count16="<<count<<" captured="<<len<<"\n";
+   if(!len||len>16384||len%16)continue;
+   D3D11_BUFFER_DESC rd{};rd.ByteWidth=UINT(len);rd.Usage=D3D11_USAGE_STAGING;rd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+   ComPtr<ID3D11Buffer> stage;if(FAILED(dev->CreateBuffer(&rd,nullptr,&stage)))continue;
+   D3D11_BOX box{};box.left=UINT(off);box.right=UINT(off+len);box.bottom=box.back=1;
+   c->CopySubresourceRegion(stage.Get(),0,0,0,0,cb.Get(),0,&box);
+   D3D11_MAPPED_SUBRESOURCE m{};if(FAILED(c->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)))continue;
+   std::vector<char> data(size_t(len),0);memcpy(data.data(),m.pData,size_t(len));c->Unmap(stage.Get(),0);
+   std::ofstream f(stem.string()+"_b"+std::to_string(i)+".bin",std::ios::binary);f.write(data.data(),data.size());
+  }
+  ++geometryCaptured;
+ }catch(...){geometryBegin=0;log("[PaybackCamera] Geometry probe stopped after error.");}
+}
 bool Draw(command_list* c,uint32_t v,uint32_t n,uint32_t first,uint32_t fi){
  if(inside||v<3||v>6||n!=1)return false;
  capture(c,false,v,n,0);
  return Override(c,false,[&](ID3D11DeviceContext* ctx){ctx->DrawInstanced(v,n,first,fi);});
 }
 bool DrawIndexed(command_list* c,uint32_t v,uint32_t n,uint32_t first,int32_t base,uint32_t fi){
+ GeometryProbe(c,v);
  if(inside||v<3||v>6||n!=1)return false;
  capture(c,false,v,n,1);
  return Override(c,false,[&](ID3D11DeviceContext* ctx){ctx->DrawIndexedInstanced(v,n,first,base,fi);});
@@ -353,7 +422,7 @@ void DestroyDevice(device* d){
 }
 void Overlay(effect_runtime*){
  std::scoped_lock g(lock);
- ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.7 (camera probe)");
+ ImGui::TextUnformatted("Payback Enhanced - Native SDR alpha 0.7.1 (geometry probe)");
  ImGui::TextUnformatted("Stock tone mapper and swapchain. No HDR hooks.");
  bool v=enabled.load();if(ImGui::Checkbox("Enable verified native controls",&v)){enabled=v;reshade::set_config_value(nullptr,section,"Enabled",v);}
  auto slider=[&](const char* label,const char* key,std::atomic<int>& value,int lo,int hi,unsigned k){
@@ -432,6 +501,15 @@ void Overlay(effect_runtime*){
  if(ImGui::Button("Stop camera capture"))cameraStart=0;
  ImGui::Text("Samples %u | Last vertical FOV %.2f deg",cameraSamples.load(),cameraFov.load());
  ImGui::TextUnformatted("CameraFOV-*.csv in PaybackRenderTrace. No camera override yet.");
+ if(ImGui::Button("Capture geometry camera (12 sec, 2 sec delay)")){
+  try{
+   geometryPath=root/("CameraGeometry-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(++serial));
+   std::filesystem::create_directories(geometryPath);geometrySeen.clear();geometryCount.clear();geometryCaptured=0;geometryLast=0;
+   auto now=GetTickCount64();geometryEnd=now+14000;geometryBegin=now+2000;
+  }catch(...){geometryBegin=0;}
+ }
+ ImGui::Text("Geometry captures %u / 16",geometryCaptured.load());
+ if(ImGui::Button("Stop geometry capture"))geometryBegin=0;
  ImGui::Separator();
  ImGui::TextUnformatted("Integrated read-only rendering capture");
  ImGui::Text("Stored shader bytes: %zu | Captured passes: %u / 160",bytesStored,captures);
@@ -480,5 +558,5 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
  reshade::unregister_event<Event::draw>(Draw);reshade::unregister_event<Event::draw_indexed>(DrawIndexed);reshade::unregister_event<Event::dispatch>(Dispatch);
  reshade::unregister_event<Event::init_pipeline>(InitPipeline);reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
  reshade::unregister_event<Event::destroy_device>(DestroyDevice);
- PaybackDLAA::instance().shutdown();shaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();compositeTargets.clear();blurState=PaybackBlur::State{};nativeBlurState=PaybackNativeBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
+ PaybackDLAA::instance().shutdown();shaders.clear();vertexShaders.clear();seen.clear();nativeTargets.clear();blurTargets.clear();compositeTargets.clear();blurState=PaybackBlur::State{};nativeBlurState=PaybackNativeBlur::State{};rockportState=PaybackRockport::State{};postFX=PaybackPostFX::Patch{};reshade::unregister_addon(addon,reshade_module);
 }
